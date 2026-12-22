@@ -2771,3 +2771,7 @@ and [journal](Journal.md) cover reproduction and investigation history.
 ## One compression run divided among jobs
 
 - [One compression run divided among jobs](ParallelJobs.md) proves chained and token-level joins, speculative parses that reproduce the serial parse, and fragment writes in any completion order.
+
+## One stream decoded by many workers
+
+- [One DEFLATE stream decoded by many workers](ParallelDecoding.md) proves that symbolic chunks in two byte planes, windows from any prefix scan and any set of start positions give the serial decoder, and bounds the time of the schedule.

@@ -251,4 +251,6 @@ the meeting position.
 
 The independent join remains the only division that lets
 a reader start at a cut. None of the three additions
-produces restart points.
+produces restart points. A reader that decodes with
+symbols for the missing window does not need them. That is
+the subject of [parallel decoding](ParallelDecoding.md).
