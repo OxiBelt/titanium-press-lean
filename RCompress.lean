@@ -2727,3 +2727,8 @@ import RCompress.Formats.Container.Rolling.TransferLedger
 import RCompress.Formats.Container.Rolling.ArchiveTraffic
 import RCompress.Formats.Container.Rolling.ExtractorAccount
 import RCompress.Formats.Container.Rolling.ExternalChannels
+import RCompress.Formats.Deflate.SpliceChain
+import RCompress.Formats.Deflate.TokenJobs
+import RCompress.Core.PackMerge
+import RCompress.Algorithms.ParseMerge
+import RCompress.Algorithms.ParseTrim

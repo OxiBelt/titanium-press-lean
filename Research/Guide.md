@@ -2767,3 +2767,7 @@ and [journal](Journal.md) cover reproduction and investigation history.
 - [Cancel intermediate transfer debt across the archive](ContainerRollingTotal.md) proves the accounting fold preserves the ordinary machine projection.
 - [Bound successful channel movement by the archive's actual debit](ContainerRollingInvoice.md) connects the amortized charge proof to the packetized entry point.
 - [Test continued delivery with independent Brotli payloads](ContainerRollingCorpus.md) checks the new archive reader under current, window-delayed and completely deferred claims.
+
+## One compression run divided among jobs
+
+- [One compression run divided among jobs](ParallelJobs.md) proves chained and token-level joins, speculative parses that reproduce the serial parse, and fragment writes in any completion order.
