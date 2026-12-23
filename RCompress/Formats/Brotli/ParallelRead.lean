@@ -11,11 +11,13 @@ front of the meta-block. It needs neither the output nor the ring of distances. 
 literal contexts are not flat, or if a distance code refers to an unknown entry, then
 the worker is blocked.
 
-`Parts` collects what the workers find when their meta-blocks fit together. The formal
-decoder of the library then accepts the stream, and its output is the expansion of all
-tokens. `segments_decode` is the side of a parallel encoder: every worker can check its
-own segment. `parts_settle` is the side of a parallel decoder: known bytes first, then
-one pass over the waiting copies.
+The first meta-blocks may use literal contexts. `Lead` collects them: one worker reads
+them in order from the start of the stream. `Parts` collects what the other workers find
+when their meta-blocks fit together. The formal decoder of the library then accepts the
+stream, and its output is the output of the lead and the expansion of all tokens.
+`segments_decode` is the side of a parallel encoder: every worker can check its own
+segment. `parts_settle` is the side of a parallel decoder: known bytes first, then one
+pass over the waiting copies.
 
 Where the meta-blocks start is an input here. The format does not say it, so a decoder
 takes it from an index or from an earlier pass. A wrong start cannot do harm, because
@@ -177,30 +179,50 @@ theorem parts_sequence (plain : e.Plain) (parts : Parts e bit pos bs tss rest)
       rw [List.flatten_cons]
       exact expands_join step run
 
-/-- **A stream read by several workers.** The first bits give the window. Then every
-    meta-block is read without the output in front of it and without the ring. If the
-    meta-blocks fit together and only fill bits follow, then the formal decoder accepts
-    the stream, and its output is the expansion of all tokens. -/
+/-- Meta-blocks at the start of a stream that one worker reads in order, with the whole
+    output in front of them. They may use literal contexts and any distance code. -/
+inductive Lead (e : Environment) : Nat → History → History → Bits → Prop where
+  | none {bit : Nat} {h : History} : Lead e bit h h []
+  | more {bit : Nat} {h mid next : History} {a b : Bits} : MetaBlock e bit h false mid a →
+      Lead e (bit+a.length) mid next b → Lead e bit h next (a++b)
+
+theorem Lead.sequence {mid : History} {a b : Bits} (lead : Lead e bit h mid a)
+    (later : Sequence e (bit+a.length) mid next b) : Sequence e bit h next (a++b) := by
+  induction lead with
+  | none => simpa using later
+  | more spec _ ih =>
+    rw [List.length_append,← Nat.add_assoc] at later
+    rw [List.append_assoc]
+    exact .more spec (ih later)
+
+/-- **A stream read by several workers.** The first bits give the window. One worker reads
+    the lead, which may be empty. Every other meta-block is read without the output in
+    front of it and without the ring. If the meta-blocks fit together and only fill bits
+    follow, then the formal decoder accepts the stream, and its output is that of the lead
+    and behind it the expansion of all tokens. -/
 theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : Bytes} {w : Window}
-    (plain : (environment ctx d w).Plain)
-    (start : (window shared).run (unpack xs) = some (w,bs))
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) 0 bs tss rest)
+    {m : History} {lead : Bits} (plain : (environment ctx d w).Plain)
+    (start : (window shared).run (unpack xs) = some (w,lead++bs))
+    (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false) :
-    ∃ out, Expands (environment ctx d w).limits [] tss.flatten out ∧
-      ∀ limit, out.length ≤ limit → decode ctx d shared limit xs = some out := by
+    ∃ out, Expands (environment ctx d w).limits m.bytes.toList tss.flatten out ∧
+      ∀ limit, m.bytes.size+out.length ≤ limit →
+        decode ctx d shared limit xs = some (m.bytes.toList++out) := by
   obtain ⟨a,wide,whole⟩ := (Grammar.run_iff ..).mp start
   have size := congrArg List.length whole
   rw [unpack_length,List.length_append] at size
-  rw [show 8*xs.length-bs.length = a.length by omega] at parts
-  obtain ⟨next,front,spec,rfl,out,text,run⟩ := parts_sequence (h := {}) plain parts rfl
-  have text : next.bytes.toList = out := by simpa using text
-  refine ⟨out,by simpa using run,fun limit le => decode_iff.mpr ⟨le,w,a,front,next,wide,spec,
-    text.symm,?_⟩⟩
-  have pad : padding (a++front).length = rest.length := by
+  rw [show 8*xs.length-(lead++bs).length = a.length by omega] at first
+  rw [List.length_append] at size
+  rw [show 8*xs.length-bs.length = a.length+lead.length by omega] at parts
+  obtain ⟨next,front,spec,rfl,out,text,run⟩ := parts_sequence plain parts rfl
+  refine ⟨out,run,fun limit le => decode_iff.mpr ⟨by simpa using le,w,a,lead++front,next,wide,
+    first.sequence spec,text.symm,?_⟩⟩
+  have pad : padding (a++(lead++front)).length = rest.length := by
     rw [List.length_append] at size
-    rw [padding,List.length_append]
+    rw [padding,List.length_append,List.length_append]
     omega
-  rw [align,pad,← fill.2,List.append_assoc,whole]
+  rw [align,pad,← fill.2,List.append_assoc,List.append_assoc,whole]
 
 /-! ## The segments of a parallel encoder -/
 
@@ -225,40 +247,47 @@ theorem Spells.expands {p : Limits} {h : Bytes} {as : List Bytes} (ok : Spells p
       rw [List.flatten_cons,List.flatten_cons]
       exact expands_join ok.1 (ih ok.2)
 
-/-- **Each segment can be checked on its own.** If every meta-block of a stream can be read
-    without the output in front of it, and its tokens stand for a segment of the input
-    behind the input in front of it, then the formal decoder returns the input. -/
+/-- **Each segment can be checked on its own.** Let every meta-block behind the lead be
+    readable without the output in front of it, and let its tokens stand for a segment of
+    the input behind the input in front of it. Then the formal decoder returns the input. -/
 theorem segments_decode {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : Bytes}
-    {w : Window} {as : List Bytes} {limit : Nat} (plain : (environment ctx d w).Plain)
-    (start : (window shared).run (unpack xs) = some (w,bs))
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) 0 bs tss rest)
+    {w : Window} {m : History} {lead : Bits} {as : List Bytes} {limit : Nat}
+    (plain : (environment ctx d w).Plain)
+    (start : (window shared).run (unpack xs) = some (w,lead++bs))
+    (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
-    (spells : Spells (environment ctx d w).limits [] tss as) (le : as.flatten.length ≤ limit) :
-    decode ctx d shared limit xs = some as.flatten := by
-  obtain ⟨out,run,done⟩ := parts_stream plain start parts fill
+    (spells : Spells (environment ctx d w).limits m.bytes.toList tss as)
+    (le : m.bytes.size+as.flatten.length ≤ limit) :
+    decode ctx d shared limit xs = some (m.bytes.toList++as.flatten) := by
+  obtain ⟨out,run,done⟩ := parts_stream plain start first parts fill
   cases run.unique spells.expands
   exact done limit le
 
 /-! ## The bytes -/
 
 /-- **The bytes of a stream read by several workers.** All workers write the bytes that
-    they know into one buffer of the output length. One pass over the copies that wait
-    completes it. The buffer then holds what the formal decoder returns. -/
+    they know into one buffer of the output length, and the lead writes its output. One
+    pass over the copies that wait completes the buffer. It then holds what the formal
+    decoder returns. -/
 theorem parts_settle {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : Bytes} {w : Window}
-    {rule : List Deferred.Cell → Nat → Nat → Bool} {buf : Bytes} {limit : Nat}
-    (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
-    (start : (window shared).run (unpack xs) = some (w,bs))
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) 0 bs tss rest)
+    {m : History} {lead : Bits} {rule : List Deferred.Cell → Nat → Nat → Bool} {buf : Bytes}
+    {limit : Nat} (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
+    (start : (window shared).run (unpack xs) = some (w,lead++bs))
+    (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
-    (size : buf.length = extent tss.flatten) (le : buf.length ≤ limit)
+    (size : buf.length = m.bytes.size+extent tss.flatten) (le : buf.length ≤ limit)
+    (front : ∀ i, i < m.bytes.size → buf[i]? = m.bytes.toList[i]?)
     (known : ∀ (i : Nat) (b : UInt8), (Deferred.cellsOf rule tss)[i]? = some (some b) →
-      buf[i]? = some b) :
-    decode ctx d shared limit xs = some (Deferred.settle buf (Deferred.listsOf rule 0 tss)) := by
-  obtain ⟨out,run,done⟩ := parts_stream plain start parts fill
+      buf[m.bytes.size+i]? = some b) :
+    decode ctx d shared limit xs =
+      some (Deferred.settle buf (Deferred.listsOf rule m.bytes.size tss)) := by
+  obtain ⟨out,run,done⟩ := parts_stream plain start first parts fill
   have length := expands_extent run
   have eq := Deferred.settle_segments careful run (buf := buf) (by simpa [length] using size)
-    (fun i lt => absurd lt (Nat.not_lt_zero i)) fun i b cell => by simpa using known i b cell
-  rw [List.length_nil,List.nil_append] at eq
+    (by simpa using front) (by simpa using known)
+  rw [Array.length_toList] at eq
   rw [eq]
   exact done limit (by omega)
 
