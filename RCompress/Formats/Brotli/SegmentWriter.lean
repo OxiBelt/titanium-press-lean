@@ -88,6 +88,7 @@ theorem glance_back {len : Nat} {hide : Bool} {i : Index}
   have fit : len ≤ k-xs.length := by omega
   simp only [effect,Nat.ne_of_gt index.2.2.2,near,fit,remember,↓reduceIte]
 
+/-- A command that writes something makes progress. -/
 theorem scan_step {c : Coding} {s s' : Categories} {q' q'' : Partial} {bits mid : Bits}
     {us vs : List Token} (positive : 0 < k)
     (first : glance e c s q pos k bits = .done (us,q',s',mid))
@@ -95,15 +96,7 @@ theorem scan_step {c : Coding} {s s' : Categories} {q' q'' : Partial} {bits mid 
     (later : scan e c s' q' (pos+ReadAhead.extent us) (k-ReadAhead.extent us) mid =
       .done (vs,q'',rest)) :
     scan e c s q pos k bits = .done (us++vs,q'',rest) := by
-  rw [scan,ite_eq_right (by omega)]
-  split
-  next got => rw [first] at got; contradiction
-  next got => rw [first] at got; contradiction
-  next got =>
-    rw [first] at got
-    cases got
-    rw [ite_eq_left (progress_iff.mpr (.inl (by omega))),later]
-    rfl
+  exact scan_cons positive first (progress_iff.mpr (.inl (by omega))) later
 
 /-- The body of a segment. The packets have to be right behind every ring that agrees with
     what is known. Then the scan finds the tokens of the parse. -/
@@ -349,12 +342,13 @@ theorem tokensOf_spells (P : Parse w) (h : Bytes) (ss : List Bytes) :
 
 /-- Every segment of the serial stream is read ahead. -/
 theorem parts_pieces (P : Parse w) (S : Spelling w mode) (method : Method)
-    (h : Bytes) (ss : List Bytes) (size : ∀ s ∈ ss, Write.fits s) (bit : Nat) (fill : Bits) :
-    Parts (environment ctx src (normal w)) bit {} h.length
+    (h : Bytes) (ss : List Bytes) (size : ∀ s ∈ ss, Write.fits s) (bit : Nat) (r : Recent)
+    (fill : Bits) :
+    Parts (environment ctx src (normal w)) (· = {}) bit r h.length
       (Segments.serial id (piece P S method) h ss ++ (stop ++ fill)) (tokensOf P h ss) fill := by
-  induction ss generalizing h bit with
+  induction ss generalizing h bit r with
   | nil =>
-    refine .last (q' := {}) ?_
+    refine .last (q := {}) (q' := {}) (r := r) rfl Partial.front_unknown ?_
     unfold ReadAhead.block
     rw [Segments.serial,List.nil_append,Grammar.run_append _ stop_ok fill]
     rfl
@@ -367,11 +361,11 @@ theorem parts_pieces (P : Parse w) (S : Spelling w mode) (method : Method)
     rw [show (phrases (P.tokens h s)).flatMap Phrase.tokens = P.tokens h s by
       simpa [phrases] using restored [] (P.tokens h s)] at first
     rw [Segments.serial,List.append_assoc]
-    refine .more first (.inl rfl) ?_
+    refine .more (q := {}) (r := r) rfl Partial.front_unknown first ?_
     have next := ih (h++s) size
       (bit+((piece P S method h s ++ (Segments.serial id (piece P S method) (h++s) ss ++
         (stop ++ fill))).length -
-        (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill)).length))
+        (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill)).length)) (q'.over r)
     have place : (h++s).length = h.length+ReadAhead.extent (P.tokens h s) := by
       rw [List.length_append,expands_extent (P.valid h s)]
     rw [place] at next
@@ -395,8 +389,8 @@ theorem stream_jobs (P : Parse w) (S : Spelling w mode) (method : Method)
 theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
     (size : ∀ s ∈ gs.flatten, Write.fits s) :
     ∃ bs fill, (window false).run (unpack (stream P S method gs)) = some (normal w,bs) ∧
-      Parts (environment ctx src (normal w)) (8*(stream P S method gs).length-bs.length) {} 0
-        bs (tokensOf P [] gs.flatten) fill ∧
+      Parts (environment ctx src (normal w)) (· = {}) (8*(stream P S method gs).length-bs.length)
+        {} 0 bs (tokensOf P [] gs.flatten) fill ∧
       fill.length < 8 ∧ fill = List.replicate fill.length false := by
   let bits := (normal w).wire ++
     ((Segments.jobs (normal w).size id (piece P S method) [] gs).flatten ++ stop)
@@ -406,7 +400,7 @@ theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (meth
     rw [stream,unpack_pack,align]
     change bits ++ fill = _
     simp only [bits,Segments.jobs_serial (piece_local P S method),List.append_assoc]
-  refine ⟨_,fill,?_,parts_pieces P S method [] gs.flatten size _ fill,?_,?_⟩
+  refine ⟨_,fill,?_,parts_pieces P S method [] gs.flatten size _ {} fill,?_,?_⟩
   · rw [whole]
     exact window_read (shared := false) (w := normal w) ⟨width.1,width.2⟩ _
   · rw [List.length_replicate]

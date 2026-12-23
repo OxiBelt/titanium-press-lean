@@ -261,6 +261,10 @@ def over (q : Partial) (r : Recent) : Recent :=
 
 theorem front_unknown : ({} : Partial).Front := by simp [Front]
 
+theorem front_known (r : Recent) : (known r).Front := by simp [Front,known]
+
+@[simp] theorem over_known (r s : Recent) : (known r).over s = r := rfl
+
 theorem over_agrees (front : q.Front) (r : Recent) : q.Agrees (q.over r) := by
   obtain ⟨a,b,c,d⟩ := q
   cases a <;> cases b <;> cases c <;> cases d <;> simp_all [Front,Agrees,over,fill]

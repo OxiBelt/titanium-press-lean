@@ -26,6 +26,10 @@ def sample (n seed letters : Nat) : Bytes := Id.run do
       for _ in [:l] do a := a.push (a[a.size-d]?.getD 0)
   return (a.toList.take n)
 
+/-- Records of 29 bytes. Three quarters of each are the same in all of them. -/
+def records (n : Nat) : Bytes := (List.range n).map fun i =>
+  if i%29 < 21 then UInt8.ofNat (i%29*7) else UInt8.ofNat ((i*i*5+i/29*13)%251)
+
 /-- The lists of a division, without empty ones. -/
 def cut (sizes : List Nat) (a : Bytes) : List Bytes :=
   match sizes with
@@ -120,9 +124,8 @@ def greedy (s : Bytes) (see : Nat → Newest.Sight) : List Token := Id.run do
 open Brotli Encode in
 /-- A compressed meta-block with codes of its own that is not the last one. -/
 def written (mode : Config) (n : Nat) (qs : List Packet) : Bits :=
-  let head := false :: low 2 (Uniform.extra n) ++ low (16+4*Uniform.extra n) (n-1) ++ [false]
   match train .payload mode qs with
-  | some x => head ++ preludeBits mode x.books ++ data mode.params x.books qs
+  | some x => SegmentWriter.openHeader n ++ preludeBits mode x.books ++ data mode.params x.books qs
   | none => []
 
 open Brotli Encode in
@@ -149,6 +152,23 @@ def workers (e : Environment) : Nat → Nat → Nat → Bits → Ahead (List (Li
       (workers e fuel (bit+(bs.length-rest.length)) (pos+extent ts) rest).map
         fun (tss,x) => (ts::tss,x)
 
+open Brotli ReadAhead in
+/-- The same if a worker that is blocked starts again with the ring in front of its
+    meta-block. It also returns the number of these starts. -/
+def restarted (e : Environment) : Nat → Nat → Recent → Nat → Bits →
+    Ahead (List (List Token) × Nat)
+  | 0, _, _, _, _ => .invalid
+  | fuel+1, bit, r, pos, bs =>
+    let first := block e bit {} pos bs
+    let again := first matches .blocked
+    match if again then block e bit (.known r) pos bs else first with
+    | .invalid => .invalid
+    | .blocked => .blocked
+    | .done (true,ts,_,_) => .done ([ts],again.toNat)
+    | .done (false,ts,q,rest) =>
+      (restarted e fuel (bit+(bs.length-rest.length)) (q.over r) (pos+extent ts) rest).map
+        fun (tss,n) => (ts::tss,n+again.toNat)
+
 /-- What the workers know, with 238 in the places that wait, and the pass behind them. -/
 def filled (h : Bytes) (tss : List (List Token)) : Bytes :=
   Deferred.settle (h ++ (Deferred.cellsOf Deferred.touches tss).map (·.getD 238))
@@ -157,7 +177,7 @@ def filled (h : Bytes) (tss : List (List Token)) : Bytes :=
 open Brotli Segments in
 /-- Jobs of a local encoder against the serial encoder, and the stream of all pieces read by
     the formal decoder and by one worker for each meta-block. -/
-def jobs (codec : Standard) : IO (Nat × Nat × Nat) := do
+def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
   let e := environment codec.context (ordinary codec) wide
   let mut divisions := 0
   let mut segments := 0
@@ -200,27 +220,75 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat) := do
       let .done (tss,_) := workers e 9 wide.wire.length 0 ((unpack wire).drop wide.wire.length)
         | throw <| IO.userError "a raw meta-block is blocked"
       verify "raw tokens" (filled [] tss == input)
-  -- Larger segments, a window of 1008 bytes and the parse of the library.
-  let input := sample 4200 7 11
-  let p := Encode.limits 10 3
-  let enc (h s : Bytes) := coded {} none (Graph.encode p 512 8 h s)
-  let near (h s : Bytes) := enc (retain wide.size h) s
-  let ss := cut [1200,600,1300] input
-  let bits := serial id near [] ss
-  verify "larger segments" ((Segments.jobs wide.size id near [] [ss.take 1,ss.drop 1]).flatten ==
-    bits && decompress codec 4200 (pack (wide.wire++bits++Brotli.stop)) == some input)
-  let .done (tss,_) := workers e 9 wide.wire.length 0 (bits++Brotli.stop)
-    | throw <| IO.userError "a larger segment is blocked"
-  verify "larger segments ahead" (filled [] tss == input &&
-    (List.zipWith (Deferred.finish Deferred.touches)
-      (Deferred.fronts Deferred.touches wide.size [] tss) tss).flatten == input)
-  waiting := waiting+(Deferred.listsOf Deferred.touches 0 tss).length
-  return (divisions,segments+ss.length,waiting)
+  -- The proved encoder with a window of 1008 bytes, with and without short codes.
+  let P := SegmentWriter.reference 10 3 512 8
+  let legal : Encode.legal 10 := ⟨by decide,by decide⟩
+  let own := SegmentWriter.own legal {}
+  let mut short := 0
+  for input in [sample 4200 7 11,records 4200] do
+    let ss := cut [1200,600,1300] input
+    let tokens := SegmentWriter.tokensOf P [] ss
+    for S in [SegmentWriter.explicit legal {},own] do
+      let wire := SegmentWriter.stream P S .payload [ss]
+      verify "larger segments" (decompress codec 4200 wire == some input)
+      let .done (tss,_) := workers e 9 wide.wire.length 0 ((unpack wire).drop wide.wire.length)
+        | throw <| IO.userError "a larger segment is blocked"
+      verify "larger segments ahead" (tss == tokens && filled [] tss == input &&
+        (List.zipWith (Deferred.finish Deferred.touches)
+          (Deferred.fronts Deferred.touches wide.size [] tss) tss).flatten == input)
+    segments := segments+ss.length
+    waiting := waiting+(Deferred.listsOf Deferred.touches 0 tokens).length
+    short := short+(tokens.flatMap fun ts => (own.packets (Encode.phrases ts)).filter fun q =>
+      q.index.any fun i => i.code < 16).length
+  let input := records 2100
+  let ss := cut [600,300,650] input
+  for gs in [ss.map ([·]),[[],ss.take 1,ss.drop 1]] do
+    verify "the number of jobs" (SegmentWriter.stream P own .payload gs ==
+      SegmentWriter.stream P own .payload [ss])
+    divisions := divisions+1
+  -- Segments that use the distances of the segments in front of them.
+  let mut starts := 0
+  for (mode,input) in [(Encode.Config.mk 0 0,records 2100),(.mk 1 3,sample 2100 3 5)] do
+    let tokens := SegmentWriter.tokensOf P [] (cut [600,300,650] input)
+    let mut bits : Bits := []
+    let mut r : Recent := {}
+    let mut pos := 0
+    for ts in tokens.dropLast do
+      let piece := coded mode (some r) ts
+      let .done (_,us,q,[]) := ReadAhead.block e (wide.wire.length+bits.length) (.known r) pos
+        piece | throw <| IO.userError "a known ring"
+      verify "tokens behind a known ring" (us == ts)
+      bits := bits++piece
+      r := q.over r
+      pos := pos+ReadAhead.extent ts
+    let wire := pack (wide.wire++bits++Brotli.stop)
+    verify "distances of other segments" (decompress codec input.length wire == some input)
+    let .done (tss,n) := restarted e 9 wide.wire.length {} 0 ((unpack wire).drop wide.wire.length)
+      | throw <| IO.userError "a worker with the ring is blocked"
+    verify "workers that start again" (tss == tokens && filled [] tss == input)
+    segments := segments+tokens.length-1
+    starts := starts+n
+  -- The first segment has literal contexts. It is read in order, the others ahead of it.
+  let first := SegmentWriter.openHeader 2 ++ ContextWitness.books ++ [true]
+  let later := sample 60 9 3
+  let bits := first ++ coded {} none (P.tokens [97,99] later) ++
+    coded {} none (P.tokens ([97,99]++later) input) ++ Brotli.stop
+  verify "contexts in front" (workers e 9 wide.wire.length 0 bits == .blocked &&
+    restarted e 9 wide.wire.length {} 0 bits == .blocked)
+  let some (false,h,rest) := readMeta e wide.wire.length {} 9 bits
+    | throw <| IO.userError "the first segment"
+  let .done (tss,_) := workers e 9 (wide.wire.length+first.length) 2 rest
+    | throw <| IO.userError "a worker behind contexts"
+  let text := [97,99]++later++input
+  verify "workers behind contexts" (h.bytes == #[97,99] && filled h.bytes.toList tss == text &&
+    decompress codec text.length (pack (wide.wire++bits)) == some text)
+  return (divisions,segments,waiting,short,starts)
 
 /-! ## Reading ahead -/
 
 open Brotli ReadAhead in
-/-- What a worker says about some bits against the formal reader behind a history. -/
+/-- What a worker says about some bits against the formal reader behind a history. It knows
+    the whole ring in front or nothing of it. -/
 def agrees (e : Environment) (bit : Nat) (q : Partial) (h : History) (bs : Bits) : Bool :=
   let text := h.bytes.toList
   match block e bit q text.length bs, readMeta e bit h 100000 bs with
@@ -228,7 +296,7 @@ def agrees (e : Environment) (bit : Nat) (q : Partial) (h : History) (bs : Bits)
   | .blocked, _ => true
   | .done _, none => false
   | .done (last,ts,q',rest), some (last',next,rest') => last == last' && rest == rest' &&
-    decide (q'.Agrees next.recent) &&
+    q'.over h.recent == next.recent &&
       (decode e.limits text ts).map (text++·) == some next.bytes.toList
 
 structure Tally where
@@ -267,13 +335,13 @@ def reading (codec : Standard) : IO (Tally × Nat) := do
       if wide.size ≤ n then
         verify "deep" (got == block e 1 {} front (bits++[true]) &&
           got == block e 1 {} (n+12345) (bits++[true]))
-      for i in [:bits.length/3] do
-        let bent := bits.modify (3*i+seed%3) (!·)
+      for i in [:bits.length/4] do
+        let bent := bits.modify (4*i+seed%4) (!·)
         for h in (histories n).take (if i%5 == 0 then 3 else 1) do
           verify "damaged meta-block" (agrees e 1 {} h bent && agrees e 1 (.known h.recent) h bent)
         t := (t.count (block e 1 {} n bent)).count (block e 1 (.known {}) n bent)
         if i%4 == 0 then
-          let short := bits.take (3*i)
+          let short := bits.take (4*i)
           verify "short meta-block" (agrees e 1 {} ⟨(sample n 5 3).toArray,{}⟩ short)
           t := t.count (block e 1 {} n short)
   -- A distance behind the reach is a dictionary word. One more byte in front and the same
@@ -459,19 +527,21 @@ open RCompress ParallelBrotli
 def parallelBrotli : IO Unit := do
   let some codec := Brotli.standard | throw <| IO.userError "Brotli dictionary"
   let (rows,uneven,skipped) ← finders
-  let (divisions,segments,waiting) ← jobs codec
+  let (divisions,segments,waiting,short,starts) ← jobs codec
   let (t,words) ← reading codec
   let (read,open_) ← rings
   let w ← copies
   let count ← schedules
-  verify "all outcomes occur" (uneven > 0 && skipped > 0 && waiting > 0 && t.done > 0 &&
-    t.blocked > 0 && t.invalid > 0 && words > 0 && read > 0 && open_ > 0 && w.order > 0 &&
-    w.careless > 0 && 0 < w.chain && w.chain < w.copies)
+  verify "all outcomes occur" (uneven > 0 && skipped > 0 && waiting > 0 && short > 0 &&
+    starts > 0 && t.done > 0 && t.blocked > 0 && t.invalid > 0 && words > 0 && read > 0 &&
+    open_ > 0 && w.order > 0 && w.careless > 0 && 0 < w.chain && w.chain < w.copies)
   IO.println s!"checked {rows} finder rows ({uneven} uneven grids, {skipped} histories with \
     skipped positions), {divisions} job divisions of {segments} Brotli segments ({waiting} \
-    waiting copies), {t.done+t.blocked+t.invalid} meta-blocks ahead ({t.blocked} blocked, \
-    {t.invalid} invalid, {words} words that depend on the position), {read} code lists behind \
-    unknown rings ({open_} open), {w.lists} drafts ({w.copies} waiting copies, {w.chain} for \
-    the next window) and {count} schedules"
+    waiting copies, {short} short codes, {starts} read again with the ring), \
+    {t.done+t.blocked+t.invalid} meta-blocks ahead ({t.blocked} blocked, {t.invalid} \
+    invalid, {words} words that depend on the position), {read} code lists behind unknown \
+    rings ({open_} open), {w.lists} drafts ({w.copies} waiting copies, {w.chain} for the \
+    next window, {w.order} lists wrong in reverse, {w.careless} without the test of own \
+    bytes) and {count} schedules"
 
 end Checks

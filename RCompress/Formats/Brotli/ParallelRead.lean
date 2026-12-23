@@ -1,6 +1,6 @@
 import RCompress.Formats.Brotli.ReadAhead
 import RCompress.Formats.Brotli.Stream
-import RCompress.Algorithms.DeferredCopies
+import RCompress.Algorithms.DeferredWindows
 
 /-!
 A whole stream read by several workers.
@@ -16,9 +16,11 @@ The first meta-blocks may use literal contexts. `Lead` collects them: one worker
 them in order from the start of the stream. `Parts` collects what the other workers find
 when their meta-blocks fit together. The formal decoder of the library then accepts the
 stream, and its output is the output of the lead and the expansion of all tokens.
+`decode_parts` is the other direction: a worker that is blocked can start again with the
+exact ring in front of its meta-block, and then only literal contexts stop it.
 `segments_decode` is the side of a parallel encoder: every worker can check its own
 segment. `parts_settle` is the side of a parallel decoder: known bytes first, then one
-pass over the waiting copies.
+pass over the waiting copies. `parts_fronts` and `parts_tree` do without this pass.
 
 Where the meta-blocks start is an input here. The format does not say it, so a decoder
 takes it from an index or from an earlier pass. A wrong start cannot do harm, because
@@ -143,39 +145,157 @@ theorem block_invalid (plain : e.Plain) (agree : q.Agrees h.recent)
   | invalid => rw [read,done] at both; contradiction
   | blocked | done => rw [read] at got; contradiction
 
+/-! ## The ring behind a meta-block -/
+
+/-- A worker finds the same payload when it gets the ring in front of its segment. -/
+theorem payload_over (front : q.Front) {kind : Kind}
+    (got : payload e bit q pos kind bs = .done (ts,q',rest)) (r : Recent) :
+    payload e bit (.known (q.over r)) pos kind bs = .done (ts,.known (q'.over r),rest) ∧
+      q'.Front := by
+  unfold payload at got ⊢
+  cases kind with
+  | done => cases got; exact ⟨rfl,front⟩
+  | metadata n | raw n =>
+    dsimp only at got ⊢
+    cases read : (alignedLiteral bit n).run bs with
+    | none => rw [read] at got; contradiction
+    | some a => rw [read] at got; cases got; exact ⟨rfl,front⟩
+  | coded n =>
+    dsimp only at got ⊢
+    cases read : (coding e.large).run bs with
+    | none => rw [read] at got; contradiction
+    | some a =>
+      rw [read] at got
+      dsimp only at got ⊢
+      split at got
+      next flat => rw [ite_eq_left flat]; exact scan_over flat front got r
+      next => contradiction
+
+/-- **The exact ring behind a meta-block.** The distances that it has recorded are the
+    newest ones, and those of the ring in front follow. -/
+theorem block_over (front : q.Front) (got : block e bit q pos bs = .done (last,ts,q',rest))
+    (r : Recent) :
+    block e bit (.known (q.over r)) pos bs = .done (last,ts,.known (q'.over r),rest) ∧
+      q'.Front := by
+  unfold block at got ⊢
+  cases head : header.run bs with
+  | none => rw [head] at got; contradiction
+  | some a =>
+    obtain ⟨hd,tail⟩ := a
+    rw [head] at got
+    dsimp only at got ⊢
+    cases read : payload e (bit+(bs.length-tail.length)) q pos hd.kind tail with
+    | invalid | blocked => rw [read] at got; contradiction
+    | done x =>
+      obtain ⟨us,q₁,r₁⟩ := x
+      rw [read] at got
+      cases got
+      obtain ⟨same,front'⟩ := payload_over front read r
+      rw [same]
+      exact ⟨rfl,front'⟩
+
+/-- **Only contexts block a worker that has the ring.** -/
+theorem block_blocked {r : Recent} (got : block e bit (.known r) pos bs = .blocked) :
+    ∃ hd tail n s c mid, header.run bs = some (hd,tail) ∧ hd.kind = .coded n ∧
+      (coding e.large).run tail = some ((s,c),mid) ∧ ¬c.Flat := by
+  unfold block at got
+  cases head : header.run bs with
+  | none => rw [head] at got; contradiction
+  | some a =>
+    obtain ⟨⟨last,kind⟩,tail⟩ := a
+    rw [head] at got
+    unfold payload at got
+    dsimp only at got
+    cases kind with
+    | done => contradiction
+    | metadata n | raw n =>
+      dsimp only at got
+      cases read : (alignedLiteral (bit+(bs.length-tail.length)) n).run tail with
+      | none | some => rw [read] at got; contradiction
+    | coded n =>
+      dsimp only at got
+      cases read : (coding e.large).run tail with
+      | none => rw [read] at got; contradiction
+      | some b =>
+        obtain ⟨⟨s,c⟩,mid⟩ := b
+        rw [read] at got
+        dsimp only at got
+        split at got
+        next =>
+          cases more : scan e c s (.known r) pos n mid with
+          | blocked => exact absurd more scan_known
+          | invalid | done => rw [more] at got; contradiction
+        next bent => exact ⟨_,tail,n,s,c,mid,rfl,rfl,read,bent⟩
+
+/-- **A worker that has the ring reads every other meta-block.** It finds the tokens and the
+    ring behind the meta-block. -/
+theorem block_known (plain : e.Plain) {front : Bits} (spec : MetaBlock e bit h last next front)
+    (rest : Bits)
+    (free : block e bit (.known h.recent) h.bytes.size (front++rest) ≠ .blocked) :
+    ∃ ts, block e bit (.known h.recent) h.bytes.size (front++rest) =
+        .done (last,ts,.known next.recent,rest) ∧
+      next.bytes.size = h.bytes.size + extent ts := by
+  cases read : block e bit (.known h.recent) h.bytes.size (front++rest) with
+  | blocked => exact absurd read free
+  | invalid =>
+    exact absurd spec (block_invalid plain (Partial.agrees_self _) rfl read front rfl)
+  | done x =>
+    obtain ⟨l,ts,q',rest'⟩ := x
+    obtain ⟨next',front',spec',eq,follow⟩ := block_meta plain (Partial.agrees_self _) rfl read
+    have one := (meta_iff (k := next.bytes.size+next'.bytes.size)).mpr
+      ⟨by omega,front,spec,(rfl : front++rest = _)⟩
+    have two := (meta_iff (k := next.bytes.size+next'.bytes.size)).mpr
+      ⟨by omega,front',spec',eq⟩
+    rw [one] at two
+    cases two
+    have known := (block_over (Partial.front_known _) read h.recent).1
+    rw [Partial.over_known,read] at known
+    have same : q' = .known (q'.over h.recent) := by simpa using known
+    have ring := follow.ring
+    rw [same,Partial.agrees_known] at ring
+    rw [same,ring]
+    exact ⟨ts,rfl,follow.size⟩
+
 /-! ## All meta-blocks -/
 
 /-- What the workers find in consecutive meta-blocks. Each meta-block is read at the bit
-    and at the output position where the one in front of it ends. The first argument of the
-    ring is what the worker knows there. A new worker knows nothing. A worker that goes on
-    to the next meta-block of its segment knows what it has recorded. The last meta-block
-    of the stream is the last one of the list. -/
-inductive Parts (e : Environment) :
-    Nat → Partial → Nat → Bits → List (List Token) → Bits → Prop where
-  | last {bit pos : Nat} {bs rest : Bits} {ts : List Token} {q q' : Partial} :
-      block e bit q pos bs = .done (true,ts,q',rest) → Parts e bit q pos bs [ts] rest
+    and at the output position where the one in front of it ends. A worker starts with the
+    entries `q` of the ring. For a new worker this is nothing. A worker that goes on to
+    the next meta-block of its segment has what it has recorded, and a worker that waits
+    for the segment in front has the whole ring. The condition `knows` says which of these
+    cases are meant. The ring `r` fills the other entries. No worker sees it, it only
+    passes from meta-block to meta-block. The last meta-block of the stream is the last
+    one of the list. -/
+inductive Parts (e : Environment) (knows : Partial → Prop) :
+    Nat → Recent → Nat → Bits → List (List Token) → Bits → Prop where
+  | last {bit pos : Nat} {bs rest : Bits} {ts : List Token} {q q' : Partial} {r : Recent} :
+      knows q → q.Front → block e bit q pos bs = .done (true,ts,q',rest) →
+      Parts e knows bit (q.over r) pos bs [ts] rest
   | more {bit pos : Nat} {bs mid rest : Bits} {ts : List Token} {tss : List (List Token)}
-      {q q' s : Partial} : block e bit q pos bs = .done (false,ts,q',mid) →
-      s = {} ∨ s = q' → Parts e (bit+(bs.length-mid.length)) s (pos+extent ts) mid tss rest →
-      Parts e bit q pos bs (ts::tss) rest
+      {q q' : Partial} {r : Recent} :
+      knows q → q.Front → block e bit q pos bs = .done (false,ts,q',mid) →
+      Parts e knows (bit+(bs.length-mid.length)) (q'.over r) (pos+extent ts) mid tss rest →
+      Parts e knows bit (q.over r) pos bs (ts::tss) rest
 
-theorem parts_sequence (plain : e.Plain) (parts : Parts e bit q pos bs tss rest)
-    (agree : q.Agrees h.recent) (at_ : pos = h.bytes.size) :
+variable {knows : Partial → Prop}
+
+theorem parts_sequence (plain : e.Plain) {r : Recent}
+    (parts : Parts e knows bit r pos bs tss rest)
+    (ring : h.recent = r) (at_ : pos = h.bytes.size) :
     ∃ next front, Sequence e bit h next front ∧ bs = front++rest ∧
       ∃ out, next.bytes.toList = h.bytes.toList ++ out ∧
         Expands e.limits h.bytes.toList tss.flatten out := by
   induction parts generalizing h with
-  | last got =>
-    obtain ⟨next,front,spec,eq,follow⟩ := block_meta plain agree (by rw [at_]) got
+  | @last bit pos bs rest ts q q' r _ front got =>
+    obtain ⟨next,front,spec,eq,follow⟩ := block_meta plain
+      ((Partial.agrees_known ..).mpr ring.symm) (by rw [at_]) (block_over front got r).1
     obtain ⟨out,text,run⟩ := follow.text
     exact ⟨next,front,.last spec,eq,out,text,by simpa using run⟩
-  | @more bit pos bs mid rest ts tss q q' s got ring _ ih =>
-    obtain ⟨m,a,spec,eq,follow⟩ := block_meta plain agree (by rw [at_]) got
-    have known : s.Agrees m.recent := by
-      rcases ring with rfl | rfl
-      · exact Partial.agrees_unknown _
-      · exact follow.ring
-    obtain ⟨next,b,later,eq',out,text,run⟩ := ih (h := m) known (by rw [follow.size,at_])
+  | @more bit pos bs mid rest ts tss q q' r _ front got _ ih =>
+    obtain ⟨m,a,spec,eq,follow⟩ := block_meta plain
+      ((Partial.agrees_known ..).mpr ring.symm) (by rw [at_]) (block_over front got r).1
+    obtain ⟨next,b,later,eq',out,text,run⟩ := ih (h := m)
+      ((Partial.agrees_known ..).mp follow.ring).symm (by rw [follow.size,at_])
     obtain ⟨first,head,step⟩ := follow.text
     have used : bs.length-mid.length = a.length := by
       rw [eq,List.length_append,Nat.add_sub_cancel]
@@ -185,6 +305,34 @@ theorem parts_sequence (plain : e.Plain) (parts : Parts e bit q pos bs tss rest)
     · rw [head] at run
       rw [List.flatten_cons]
       exact expands_join step run
+
+/-- **Every other stream has such parts.** Workers that wait for the ring read all
+    meta-blocks of the formal format, or one of the meta-blocks has literal contexts that
+    are not flat. -/
+theorem sequence_parts (plain : e.Plain) {front : Bits} (spec : Sequence e bit h next front)
+    (rest : Bits) :
+    (∃ tss, Parts e (fun q => ∃ r, q = .known r) bit h.recent h.bytes.size (front++rest)
+      tss rest) ∨
+    ∃ (bit' : Nat) (h' : History) (tail : Bits), Sequence e bit' h' next tail ∧
+      tail <:+ front ∧ block e bit' (.known h'.recent) h'.bytes.size (tail++rest) = .blocked := by
+  induction spec with
+  | @last bit h next a spec =>
+    by_cases free : block e bit (.known h.recent) h.bytes.size (a++rest) = .blocked
+    · exact .inr ⟨bit,h,a,.last spec,List.suffix_rfl,free⟩
+    · obtain ⟨ts,done,_⟩ := block_known plain spec rest free
+      exact .inl ⟨[ts],.last (r := h.recent) ⟨_,rfl⟩ (Partial.front_known _) done⟩
+  | @more bit h mid next a b spec later ih =>
+    by_cases free : block e bit (.known h.recent) h.bytes.size (a++b++rest) = .blocked
+    · exact .inr ⟨bit,h,a++b,.more spec later,List.suffix_rfl,free⟩
+    · rw [List.append_assoc] at free
+      obtain ⟨ts,done,size⟩ := block_known plain spec (b++rest) free
+      rcases ih with ⟨tss,parts⟩ | ⟨bit',h',tail,seq,end_,stuck⟩
+      · refine .inl ⟨ts::tss,?_⟩
+        rw [List.append_assoc]
+        refine .more (r := h.recent) ⟨_,rfl⟩ (Partial.front_known _) done ?_
+        rw [List.length_append,Nat.add_sub_cancel,← size]
+        exact parts
+      · exact .inr ⟨bit',h',tail,seq,end_.trans (List.suffix_append ..),stuck⟩
 
 /-- Meta-blocks at the start of a stream that one worker reads in order, with the whole
     output in front of them. They may use literal contexts and any distance code. -/
@@ -211,7 +359,8 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
     {m : History} {lead : Bits} (plain : (environment ctx d w).Plain)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) knows (8*xs.length-bs.length) m.recent m.bytes.size
+      bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false) :
     ∃ out, Expands (environment ctx d w).limits m.bytes.toList tss.flatten out ∧
       ∀ limit, m.bytes.size+out.length ≤ limit →
@@ -223,7 +372,7 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
   rw [List.length_append] at size
   rw [show 8*xs.length-bs.length = a.length+lead.length by omega] at parts
   obtain ⟨next,front,spec,rfl,out,text,run⟩ :=
-    parts_sequence plain parts (Partial.agrees_unknown _) rfl
+    parts_sequence plain parts rfl rfl
   refine ⟨out,run,fun limit le => decode_iff.mpr ⟨by simpa using le,w,a,lead++front,next,wide,
     first.sequence spec,text.symm,?_⟩⟩
   have pad : padding (a++(lead++front)).length = rest.length := by
@@ -231,6 +380,34 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
     rw [padding,List.length_append,List.length_append]
     omega
   rw [align,pad,← fill.2,List.append_assoc,List.append_assoc,whole]
+
+/-- **What can stop a parallel decoder.** Let the formal decoder accept a stream of the
+    ordinary format. Then workers that wait for the ring read all of its meta-blocks and
+    these fit together, or one meta-block has literal contexts that are not flat. -/
+theorem decode_parts {ctx : ContextTables} {d : Sources} {shared : Bool} {xs out : Bytes}
+    {limit : Nat} (plain : ∀ w, (environment ctx d w).Plain)
+    (ok : decode ctx d shared limit xs = some out) :
+    ∃ w bs fill, (window shared).run (unpack xs) = some (w,bs) ∧
+      (fill.length < 8 ∧ fill = List.replicate fill.length false) ∧
+      ((∃ tss, Parts (environment ctx d w) (fun q => ∃ r, q = .known r)
+        (8*xs.length-bs.length) {} 0 bs tss fill) ∨
+      ∃ (bit : Nat) (h : History) (tail : Bits), tail++fill <:+ bs ∧
+        block (environment ctx d w) bit (.known h.recent) h.bytes.size (tail++fill) =
+          .blocked) := by
+  obtain ⟨_,w,a,b,next,wide,spec,_,eq⟩ := decode_iff.mp ok
+  let fill := List.replicate (padding (a++b).length) false
+  have whole : unpack xs = a++(b++fill) := by rw [eq,align,List.append_assoc]
+  have size := congrArg List.length whole
+  rw [unpack_length,List.length_append] at size
+  refine ⟨w,b++fill,fill,by rw [whole];exact Grammar.run_append _ wide _,⟨?_,?_⟩,?_⟩
+  · rw [List.length_replicate]
+    exact Nat.mod_lt _ (by decide)
+  · rw [List.length_replicate]
+  · rw [show 8*xs.length-(b++fill).length = a.length by omega]
+    rcases sequence_parts (plain w) spec fill with parts | ⟨bit,h,tail,_,end_,stuck⟩
+    · exact .inl parts
+    · obtain ⟨head,rfl⟩ := end_
+      exact .inr ⟨bit,h,tail,⟨head,(List.append_assoc ..).symm⟩,stuck⟩
 
 /-! ## The segments of a parallel encoder -/
 
@@ -263,7 +440,8 @@ theorem segments_decode {ctx : ContextTables} {d : Sources} {shared : Bool} {xs 
     (plain : (environment ctx d w).Plain)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) knows (8*xs.length-bs.length) m.recent m.bytes.size
+      bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
     (spells : Spells (environment ctx d w).limits m.bytes.toList tss as)
     (le : m.bytes.size+as.flatten.length ≤ limit) :
@@ -283,7 +461,8 @@ theorem parts_settle {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
     {limit : Nat} (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) knows (8*xs.length-bs.length) m.recent m.bytes.size
+      bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
     (size : buf.length = m.bytes.size+extent tss.flatten) (le : buf.length ≤ limit)
     (front : ∀ i, i < m.bytes.size → buf[i]? = m.bytes.toList[i]?)
@@ -298,5 +477,46 @@ theorem parts_settle {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
   rw [Array.length_toList] at eq
   rw [eq]
   exact done limit (by omega)
+
+/-- **The bytes without a serial pass.** The windows pass from segment to segment, and each
+    step runs only the waiting copies that the next window depends on. Then every segment
+    finishes on its own, and the segments in a row are what the formal decoder returns
+    behind the lead. -/
+theorem parts_fronts {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : Bytes} {w : Window}
+    {m : History} {lead : Bits} {rule : List Deferred.Cell → Nat → Nat → Bool} {n limit : Nat}
+    (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
+    (start : (window shared).run (unpack xs) = some (w,lead++bs))
+    (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
+    (parts : Parts (environment ctx d w) knows (8*xs.length-bs.length) m.recent m.bytes.size
+      bs tss rest)
+    (fill : rest.length < 8 ∧ rest = List.replicate rest.length false) (wide : w.size ≤ n)
+    (le : m.bytes.size+extent tss.flatten ≤ limit) :
+    decode ctx d shared limit xs = some (m.bytes.toList ++ (List.zipWith (Deferred.finish rule)
+      (Deferred.fronts rule n (retain n m.bytes.toList) tss) tss).flatten) := by
+  obtain ⟨out,run,done⟩ := parts_stream plain start first parts fill
+  rw [← Deferred.finish_fronts careful wide run]
+  exact done limit (by rw [expands_extent run]; exact le)
+
+/-- The same with windows from the maps of the segments and a balanced tree. -/
+theorem parts_tree {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : Bytes} {w : Window}
+    {m : History} {lead : Bits} {rule : List Deferred.Cell → Nat → Nat → Bool} {n limit : Nat}
+    (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
+    (start : (window shared).run (unpack xs) = some (w,lead++bs))
+    (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
+    (parts : Parts (environment ctx d w) knows (8*xs.length-bs.length) m.recent m.bytes.size
+      bs tss rest)
+    (fill : rest.length < 8 ∧ rest = List.replicate rest.length false) (wide : w.size ≤ n)
+    (le : m.bytes.size+extent tss.flatten ≤ limit) :
+    ∃ ss : List (List (Provenance.Sym n)),
+      tss.map (Provenance.trace (environment ctx d w).limits n) = ss.map some ∧
+      decode ctx d shared limit xs = some (m.bytes.toList ++
+        (List.zipWith (fun x ts => Deferred.finish rule x.toList ts)
+          (Provenance.treeScan (Provenance.frame n m.bytes.toList) (ss.map Provenance.tailOf))
+          tss).flatten) := by
+  obtain ⟨out,run,done⟩ := parts_stream plain start first parts fill
+  obtain ⟨ss,maps,eq⟩ := Deferred.finish_tree careful wide run
+  refine ⟨ss,maps,?_⟩
+  rw [← eq]
+  exact done limit (by rw [expands_extent run]; exact le)
 
 end RCompress.Brotli.ReadAhead

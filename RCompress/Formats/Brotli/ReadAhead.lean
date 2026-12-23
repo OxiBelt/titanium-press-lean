@@ -625,6 +625,132 @@ theorem scan_deep (plain : e.Plain) (flat : c.Flat) (deep : e.window ≤ h.bytes
     (Partial.agrees_unknown h.recent) (pos := e.window) (by omega)
   rwa [got] at both
 
+/-! ## The ring behind a body -/
+
+/-- One command and the scan of the rest. -/
+theorem scan_cons {q'' : Partial} {more : Bits} {vs : List Token} (positive : 0 < k)
+    (first : glance e c s q pos k bs = .done (us,q',s',more))
+    (moves : progress pos (pos+extent us) s s' bs more = true)
+    (later : scan e c s' q' (pos+extent us) (k-extent us) more = .done (vs,q'',rest)) :
+    scan e c s q pos k bs = .done (us++vs,q'',rest) := by
+  rw [scan,ite_eq_right (by omega)]
+  split
+  next got => rw [first] at got; contradiction
+  next got => rw [first] at got; contradiction
+  next got =>
+    rw [first] at got
+    cases got
+    rw [ite_eq_left moves,later]
+    rfl
+
+theorem remember_over (front : q.Front) (r : Recent) (m : Nat) (v : Reference) :
+    remember (.known (q.over r)) m v = .known ((remember q m v).over r) ∧
+      (remember q m v).Front := by
+  unfold remember
+  split
+  · exact ⟨by rw [Partial.record_known,Partial.record_over front],Partial.record_front front ..⟩
+  · exact ⟨rfl,front⟩
+
+/-- A worker reads the same command when it gets the ring in front of its segment. -/
+theorem glance_over (flat : c.Flat) (front : q.Front)
+    (got : glance e c s q pos k bs = .done (ts,q',s',rest)) (r : Recent) :
+    glance e c s (.known (q.over r)) pos k bs = .done (ts,.known (q'.over r),s',rest) ∧
+      q'.Front := by
+  have blind := instruction_blind (t := e.context) (s := s) flat (Partial.over_agrees front r)
+    0 0 k bs
+  unfold glance at got ⊢
+  cases read : (instruction e.context c s (q.fill {}) 0 0 k).run bs with
+  | none => rw [read] at got; contradiction
+  | some a =>
+    obtain ⟨op,rest'⟩ := a
+    rw [read] at got blind
+    dsimp only at got blind
+    cases ref : op.reference with
+    | none =>
+      rw [ref] at got
+      cases got
+      obtain ⟨op',parsed,same⟩ := blind (by simp [ref])
+      have only : op'.reference = none := by
+        have := congrArg Instruction.reference same
+        simpa [Instruction.plain,ref] using this
+      have lits : op'.literals = op.literals := (congrArg Instruction.literals same :)
+      have cats : op'.categories = op.categories := (congrArg Instruction.categories same :)
+      rw [show (instruction e.context c s ((Partial.known (q.over r)).fill {}) 0 0 k).run bs =
+        some (op',_) from parsed]
+      dsimp only
+      rw [only,lits,cats]
+      exact ⟨rfl,front⟩
+    | some v =>
+      rw [ref] at got
+      dsimp only at got
+      split at got
+      next sees =>
+        obtain ⟨op',parsed,same⟩ := blind (by intro w eq; rw [ref] at eq; cases eq; exact sees)
+        obtain ⟨v',ref',equal⟩ : ∃ v', op'.reference = some v' ∧ v'.plain = v.plain := by
+          have := congrArg Instruction.reference same
+          simp only [Instruction.plain,ref,Option.map_some] at this
+          exact Option.map_eq_some_iff.mp this
+        have act (m n : Nat) : effect e m v' n = effect e m v n := by
+          change effect e m v'.plain n = effect e m v.plain n
+          rw [equal]
+        have move (p : Partial) (m : Nat) : remember p m v' = remember p m v := by
+          change remember p m v'.plain = remember p m v.plain
+          rw [equal]
+        have lits : op'.literals = op.literals := (congrArg Instruction.literals same :)
+        have cats : op'.categories = op.categories := (congrArg Instruction.categories same :)
+        rw [show (instruction e.context c s ((Partial.known (q.over r)).fill {}) 0 0 k).run bs =
+          some (op',rest') from parsed]
+        dsimp only
+        rw [ref',lits,cats]
+        dsimp only
+        rw [Partial.sees_known,ite_eq_left rfl,act,move]
+        split at got
+        next => contradiction
+        next fit =>
+          cases got
+          obtain ⟨known,front'⟩ := remember_over front r
+            (min e.window (pos+op.literals.length)) v
+          rw [known]
+          exact ⟨rfl,front'⟩
+      next => contradiction
+
+/-- **The exact ring behind a body.** A worker with an unknown ring finds the ring behind its
+    body as soon as the ring in front of it is there: the distances that the body has
+    recorded and then the newest ones in front. -/
+theorem scan_over (flat : c.Flat) (front : q.Front)
+    (got : scan e c s q pos k bs = .done (ts,q',rest)) (r : Recent) :
+    scan e c s (.known (q.over r)) pos k bs = .done (ts,.known (q'.over r),rest) ∧
+      q'.Front := by
+  fun_induction scan e c s q pos k bs generalizing ts q' rest with
+  | case1 s q pos bs covered =>
+    cases got
+    exact ⟨by rw [scan];simp [covered],front⟩
+  | case2 | case3 | case4 | case6 => contradiction
+  | case5 s q pos k bs positive us q₁ s' mid first moves ih =>
+    obtain ⟨first',front'⟩ := glance_over flat front first r
+    cases more : scan e c s' q₁ (pos+extent us) (k-extent us) mid with
+    | invalid | blocked => rw [more] at got; contradiction
+    | done x =>
+      obtain ⟨vs,q₂,bs'⟩ := x
+      obtain ⟨later,last⟩ := ih front' more
+      rw [more] at got
+      cases got
+      exact ⟨scan_cons (Nat.pos_of_ne_zero positive) first' moves later,last⟩
+
+/-- The formal reader has this ring behind the body. -/
+theorem run_ring (plain : e.Plain) (flat : c.Flat)
+    (reach : min e.window pos = min e.window h.bytes.size)
+    (got : scan e c s {} pos k bs = .done (ts,q',rest)) :
+    ∃ next, run e c s h k bs = some (next,rest) ∧ Follows e h ts q' next ∧
+      next.recent = q'.over h.recent := by
+  obtain ⟨same,front⟩ := scan_over flat Partial.front_unknown got h.recent
+  have both := scan_run (h := h) (s := s) (k := k) (bs := bs) plain flat
+    (Partial.agrees_self h.recent) reach
+  rw [show Partial.known h.recent = .known (({} : Partial).over h.recent) from rfl,same] at both
+  obtain ⟨next,done,follow⟩ := both
+  have ring := (Partial.agrees_known _ _).mp follow.ring
+  exact ⟨next,done,⟨ring ▸ Partial.over_agrees front _,follow.text⟩,ring.symm⟩
+
 /-! ## When the contexts are flat -/
 
 theorem many_length {α : Type} {g : Grammar α} {n : Nat} {xs : List α} {bs rest : Bits}
