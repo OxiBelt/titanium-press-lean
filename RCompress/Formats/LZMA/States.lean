@@ -263,4 +263,96 @@ theorem rest_same (s : Fin 12) (ms : List Move) (r r' : Recent Nat)
       | new => rfl
   exact Prod.ext (same _ (own x (List.mem_of_mem_tail mem))) (same _ (fresh x mem))
 
+/-! ## What a worker knows before the state -/
+
+/-- The states in front of the tokens. -/
+def stops (s : Fin 12) : List Kind → List (Fin 12)
+  | [] => []
+  | k::ks => s :: stops (next s k) ks
+
+theorem stops_drop (s : Fin 12) (ks : List Kind) (n : Nat) :
+    (stops s ks).drop n = stops (walk s (ks.take n)) (ks.drop n) := by
+  induction n generalizing s ks with
+  | zero => rfl
+  | succ n ih =>
+    cases ks with
+    | nil => rfl
+    | cons k ks => exact ih (next s k) ks
+
+/-- From the fifth token on the states do not depend on the state in front of the segment. -/
+theorem stops_same (s t : Fin 12) (ks : List Kind) :
+    (stops s ks).drop 4 = (stops t ks).drop 4 := by
+  rw [stops_drop,stops_drop]
+  by_cases long : 4 ≤ ks.length
+  · rw [walk_sync (.inl (by rw [List.length_take];omega)) s t]
+  · rw [List.drop_eq_nil_of_le (by omega)]
+    rfl
+
+/-- The distances that tokens read depend on the state only through its kind. -/
+theorem reads_congr {lit : Nat → α} {r : Recent α} {s t : Fin 12} (same : 7 ≤ s ↔ 7 ≤ t)
+    (ms : List Move) : reads lit s r ms = reads lit t r ms := by
+  induction ms generalizing s t r with
+  | nil => rfl
+  | cons m ms ih =>
+    rw [reads,reads,ih ((matched_iff s m.kind).trans (matched_iff t m.kind).symm)]
+    congr 2
+    cases m with
+    | literal => simp only [Recent.peek,same]
+    | copy | repeated | short => rfl
+
+/-- **Only the first tokens wait for the segments in front.** Let no token of a segment repeat
+    a distance from before the segment. From the second token on the distances that the
+    tokens read are the same for all histories, and from the fifth token on the states are. -/
+theorem settled (s t : Fin 12) (r r' : Recent Nat) (ms : List Move)
+    (own : ∀ x ∈ reads .new s unknown ms, ∀ o, x.1 = some o → o.isOld = false) :
+    (stops s (ms.map Move.kind)).drop 4 = (stops t (ms.map Move.kind)).drop 4 ∧
+      (reads id s r ms).tail = (reads id t r' ms).tail := by
+  refine ⟨stops_same ..,(rest_same s ms r r' own).trans ?_⟩
+  cases ms with
+  | nil => rfl
+  | cons m ms => exact reads_congr ((matched_iff s m.kind).trans (matched_iff t m.kind).symm) ms
+
+/-- What every token contributes. `f` sees the state, the distances that the token repeats and
+    reads, and the token. -/
+def spelled {T X : Type} (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List X) (s : Fin 12) (r : Recent Nat) :
+    List T → List (List X)
+  | [] => []
+  | t::ts => f s (r.reuse (move t),r.peek s (move t)) t ::
+    spelled move f (next s (move t).kind) (r.push id (move t)) ts
+
+theorem spelled_zip {T X : Type} (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List X) (s : Fin 12) (r : Recent Nat)
+    (ts : List T) : spelled move f s r ts = List.zipWith (fun x t => f x.1 x.2 t)
+      ((stops s ((ts.map move).map Move.kind)).zip (reads id s r (ts.map move))) ts := by
+  induction ts generalizing s r with
+  | nil => rfl
+  | cons t ts ih =>
+    rw [spelled,ih]
+    rfl
+
+/-- **A worker can summarize all but four tokens at once.** The contributions from the fifth
+    token on are the same for all histories. -/
+theorem spelled_same {T X : Type} (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List X) (s t : Fin 12) (r r' : Recent Nat)
+    (ts : List T)
+    (own : ∀ x ∈ reads .new s unknown (ts.map move), ∀ o, x.1 = some o → o.isOld = false) :
+    (spelled move f s r ts).drop 4 = (spelled move f t r' ts).drop 4 := by
+  obtain ⟨states,distances⟩ := settled s t r r' (ts.map move) own
+  have later (xs : List (Option Nat × Option Nat)) : xs.drop 4 = xs.tail.drop 3 := by
+    rw [List.drop_tail]
+  rw [spelled_zip,spelled_zip,List.drop_zipWith,List.drop_zipWith,List.zip_eq_zipWith,
+    List.zip_eq_zipWith,List.drop_zipWith,List.drop_zipWith,states,later,later,distances]
+
+theorem spelled_take {T X : Type} (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List X) (s : Fin 12) (r : Recent Nat)
+    (ts : List T) (n : Nat) :
+    (spelled move f s r ts).take n = spelled move f s r (ts.take n) := by
+  induction n generalizing s r ts with
+  | zero => rfl
+  | succ n ih =>
+    cases ts with
+    | nil => rfl
+    | cons t ts => rw [spelled,List.take_succ_cons,ih,List.take_succ_cons,spelled]
+
 end RCompress.LZMA

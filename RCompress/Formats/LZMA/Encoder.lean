@@ -1,6 +1,7 @@
 import RCompress.Algorithms.BoundedEffect
 import RCompress.Algorithms.LaneFinder
 import RCompress.Formats.LZMA.RangeCoder
+import RCompress.Formats.LZMA.States
 
 /-!
 An LZMA encoder in parallel phases that writes the bytes of the serial one.
@@ -180,6 +181,38 @@ theorem parallel_bounded {N : Nat} {lane : Nat → Lane} {segs : List (Nat × Na
       (probs.scan (fun a b c => (a c).mul (b c)) (fun a st c => (a c).act (st c)) st) segs =
         e.serial (e.search (List.range N)) q st segs :=
   parallel_serial inside serves q st states leaves (bounded_scan probs _ effects st)
+
+/-! ## Summaries before the state is known -/
+
+omit [DecidableEq C] [DecidableEq E] in
+/-- The events of an encoder that carries the state of LZMA and the last distances. A token
+    may contain its position. -/
+theorem expand_spelled (e : Encoder C T (Fin 12 × Recent Nat) E B) (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List (E × Bool))
+    (moves : ∀ q t, e.move q t = (next q.1 (move t).kind,q.2.push id (move t)))
+    (events : ∀ q t, e.events q t = f q.1 (q.2.reuse (move t),q.2.peek q.1 (move t)) t)
+    (q : Fin 12 × Recent Nat) (ts : List T) :
+    e.expand q ts = (spelled move f q.1 q.2 ts).flatten := by
+  induction ts generalizing q with
+  | nil => rfl
+  | cons t ts ih => rw [Encoder.expand,ih,events,moves,spelled,List.flatten_cons]
+
+omit [DecidableEq C] [DecidableEq E] in
+/-- **Only four tokens wait for the state.** Let no token of a segment repeat a distance from
+    before the segment. The events behind the fourth token are the same for all states and
+    distances in front of the segment. A worker can summarize them at once, and a step of the
+    scan adds the events of at most four tokens. -/
+theorem expand_same (e : Encoder C T (Fin 12 × Recent Nat) E B) (move : T → Move)
+    (f : Fin 12 → Option Nat × Option Nat → T → List (E × Bool))
+    (moves : ∀ q t, e.move q t = (next q.1 (move t).kind,q.2.push id (move t)))
+    (events : ∀ q t, e.events q t = f q.1 (q.2.reuse (move t),q.2.peek q.1 (move t)) t)
+    (ts : List T)
+    (own : ∀ x ∈ reads .new 0 unknown (ts.map move), ∀ o, x.1 = some o → o.isOld = false) :
+    ∃ rest, ∀ q, e.expand q ts = e.expand q (ts.take 4)++rest := by
+  refine ⟨((spelled move f 0 ⟨1,1,1,1⟩ ts).drop 4).flatten,fun q => ?_⟩
+  rw [expand_spelled e move f moves events,expand_spelled e move f moves events,
+    spelled_same move f 0 q.1 ⟨1,1,1,1⟩ q.2 ts own,← spelled_take,← List.flatten_append,
+    List.take_append_drop]
 
 /-! ## The coder of LZMA and the serial decoder -/
 

@@ -864,6 +864,11 @@ def pipeline : IO Whole := do
       let own := reads Origin.new q.state unknown moves
       verify "own distances" (own.all fun x => x.1.all (!·.isOld))
       verify "only the first token looks back" (own.tail.all fun x => x.2.all (!·.isOld))
+      -- Any other history changes the events of the first four tokens only.
+      for other in List.finRange 12 do
+        let q' : Spot := {q with state := other,recent := ⟨3,2,5,7⟩}
+        let behind (q : Spot) := (e.expand q ts).drop (e.expand q (ts.take 4)).length
+        verify "events behind four tokens" (behind q' == behind q)
       q := after
     let framedAll := (serial.zip segs).zipIdx.flatMap fun ((body,s),i) => framed (i == 0) s.2 body
     let count (f : Op → Bool) : Nat := tokens.flatten.countP f
