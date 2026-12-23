@@ -2751,3 +2751,4 @@ import RCompress.Cost.TreeWindows
 import RCompress.Cost.CleanChain
 import RCompress.Algorithms.NewestIndex
 import RCompress.Algorithms.SegmentJobs
+import RCompress.Formats.Brotli.UnknownRing
