@@ -2755,3 +2755,7 @@ import RCompress.Algorithms.LaneFinder
 import RCompress.Algorithms.SuffixTree
 import RCompress.Algorithms.CarriedModel
 import RCompress.Formats.LZMA.States
+import RCompress.Formats.LZMA.RangeCoder
+import RCompress.Formats.LZMA.Literals
+import RCompress.Formats.LZMA.Units
+import RCompress.Algorithms.UnitCuts
