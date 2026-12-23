@@ -2775,3 +2775,7 @@ and [journal](Journal.md) cover reproduction and investigation history.
 ## One stream decoded by many workers
 
 - [One DEFLATE stream decoded by many workers](ParallelDecoding.md) proves that symbolic chunks in two byte planes, windows from any prefix scan and any set of start positions give the serial decoder, and bounds the time of the schedule.
+
+## One Brotli stream written and read by several workers
+
+- [One Brotli stream written and read by several workers](ParallelBrotli.md) proves that segments with a canonical finder join to the serial stream, that meta-blocks without literal contexts are read before the output in front of them, and that the waiting copies cost a ceiling only in one serial pass.
