@@ -412,6 +412,56 @@ theorem Patch.Fits.append (ok : c.Fits full) (more : Bytes) : c.Fits (full++more
   rw [List.getElem?_append_left (by omega),List.getElem?_append_left (by omega)]
   exact ok.same i lt
 
+/-- The waiting copies of a segment, placed behind the bytes in front of it, are copies
+    of the finished output in the order of their places. -/
+theorem draft_fits (careful : Careful rule) (run : Expands p h ts out) :
+    Ordered ((draft rule [] ts).2.map (Patch.shift h.length)) ∧
+      ∀ c ∈ (draft rule [] ts).2.map (Patch.shift h.length), c.Fits (h++out) := by
+  obtain ⟨_,fits,ordered,_⟩ := draft_spec (cells := []) (a := []) careful
+    ⟨rfl,by simp⟩ (by simpa using run)
+  constructor
+  · refine List.pairwise_map.mpr (ordered.imp fun {a b} le => ?_)
+    simp only [Patch.shift]
+    omega
+  · intro c mem
+    obtain ⟨x,at_,rfl⟩ := List.mem_map.mp mem
+    exact (fits x at_).2
+
+/-- A buffer with the bytes in front and the known cells is right wherever no copy waits. -/
+theorem draft_open (careful : Careful rule) (run : Expands p h ts out)
+    (front : ∀ i, i < h.length → buf[i]? = h[i]?)
+    (known : ∀ (i : Nat) (b : UInt8), (draft rule [] ts).1[i]? = some (some b) →
+      buf[h.length+i]? = some b) {j : Nat} (small : j < (h++out).length)
+    (free : ∀ c ∈ (draft rule [] ts).2.map (Patch.shift h.length), ¬c.Covers j) :
+    buf[j]? = (h++out)[j]? := by
+  obtain ⟨shown,_,_,waits⟩ := draft_spec (cells := []) (a := []) careful
+    ⟨rfl,by simp⟩ (by simpa using run)
+  rw [List.nil_append] at shown
+  by_cases low : j < h.length
+  · rw [front j low,List.getElem?_append_left low]
+  · obtain ⟨i,rfl⟩ : ∃ i, j = h.length+i := ⟨j-h.length,by omega⟩
+    have inside : i < (draft rule [] ts).1.length := by
+      rw [List.length_append] at small
+      rw [shown.size]
+      omega
+    rw [List.getElem?_append_right (by omega),Nat.add_sub_cancel_left]
+    cases cell : (draft rule [] ts).1[i] with
+    | some b =>
+      have at_ : (draft rule [] ts).1[i]? = some (some b) := by
+        rw [List.getElem?_eq_getElem inside,cell]
+      rw [known i b at_,shown.known i b at_]
+    | none =>
+      have at_ : (draft rule [] ts).1[i]? = some none := by
+        rw [List.getElem?_eq_getElem inside,cell]
+      rcases waits i at_ with old | ⟨c,mem,cover⟩
+      · simp at old
+      · refine absurd ?_ (free _ (List.mem_map_of_mem mem))
+        have := cover.1
+        have := cover.2
+        unfold Patch.Covers Patch.shift
+        dsimp only
+        omega
+
 /-- One segment within a longer buffer. The bytes in front of the segment are right, and
     so are its known cells. Then its waiting copies make the whole segment right, and
     they change nothing behind it. -/
@@ -423,52 +473,18 @@ theorem settle_segment (careful : Careful rule) (run : Expands p h ts out) {more
     let done := settle buf ((draft rule [] ts).2.map (Patch.shift h.length))
     (∀ j, j < h.length+out.length → done[j]? = (h++out)[j]?) ∧
     ∀ j, h.length+out.length ≤ j → done[j]? = buf[j]? := by
-  obtain ⟨shown,fits,ordered,waits⟩ := draft_spec (cells := []) (a := []) careful
-    ⟨rfl,by simp⟩ (by simpa using run)
-  rw [List.nil_append] at shown fits
-  have fits_ : ∀ c ∈ (draft rule [] ts).2.map (Patch.shift h.length), c.Fits (h++out) := by
-    intro c mem
-    obtain ⟨x,at_,rfl⟩ := List.mem_map.mp mem
-    exact (fits x at_).2
-  have ordered_ : Ordered ((draft rule [] ts).2.map (Patch.shift h.length)) := by
-    refine List.pairwise_map.mpr (ordered.imp fun {a b} le => ?_)
-    simp only [Patch.shift]
-    omega
+  obtain ⟨ordered,fits⟩ := draft_fits careful run
   constructor
   · intro j lt
     let right := fun j => j < (h++out).length ∧
       ∀ c ∈ (draft rule [] ts).2.map (Patch.shift h.length), ¬c.Covers j
     have ready : Ready right ((draft rule [] ts).2.map (Patch.shift h.length)) :=
-      ordered_ready ordered_ fits_ fun j small free => ⟨small,free⟩
+      ordered_ready ordered fits fun j small free => ⟨small,free⟩
     have start (j : Nat) (ok : right j) : buf[j]? = (h++out++more)[j]? := by
       rw [List.getElem?_append_left ok.1]
-      by_cases low : j < h.length
-      · rw [front j low,List.getElem?_append_left low]
-      · obtain ⟨i,rfl⟩ : ∃ i, j = h.length+i := ⟨j-h.length,by omega⟩
-        have inside : i < (draft rule [] ts).1.length := by
-          have := ok.1
-          rw [List.length_append] at this
-          rw [shown.size]
-          omega
-        rw [List.getElem?_append_right (by omega),Nat.add_sub_cancel_left]
-        cases cell : (draft rule [] ts).1[i] with
-        | some b =>
-          have at_ : (draft rule [] ts).1[i]? = some (some b) := by
-            rw [List.getElem?_eq_getElem inside,cell]
-          rw [known i b at_,shown.known i b at_]
-        | none =>
-          have at_ : (draft rule [] ts).1[i]? = some none := by
-            rw [List.getElem?_eq_getElem inside,cell]
-          rcases waits i at_ with old | ⟨c,mem,cover⟩
-          · simp at old
-          · refine absurd ?_ (ok.2 _ (List.mem_map_of_mem mem))
-            have := cover.1
-            have := cover.2
-            unfold Patch.Covers Patch.shift
-            dsimp only
-            omega
+      exact draft_open careful run front known ok.1 ok.2
     have small : j < (h++out).length := by rw [List.length_append];exact lt
-    rw [settle_right len (fun c mem => (fits_ c mem).append more) ready start (j := j) ?_,
+    rw [settle_right len (fun c mem => (fits c mem).append more) ready start (j := j) ?_,
       List.getElem?_append_left small]
     by_cases free : ∀ c ∈ (draft rule [] ts).2.map (Patch.shift h.length), ¬c.Covers j
     · exact .inl ⟨small,free⟩
@@ -478,7 +494,7 @@ theorem settle_segment (careful : Careful rule) (run : Expands p h ts out) {more
   · intro j le
     apply settle_outside
     intro c mem cover
-    have := (fits_ c mem).room
+    have := (fits c mem).room
     rw [List.length_append] at this
     have := cover.2
     omega
@@ -526,16 +542,19 @@ theorem finish_exact (careful : Careful rule) (run : Expands p h ts out) :
   simp only [finish,done]
   simp
 
-/-- The last window of the bytes in front is enough. -/
-theorem finish_retain {w : Nat} (careful : Careful rule) (le : p.window ≤ w)
-    (run : Expands p h ts out) : finish rule (retain w h) ts = out := by
-  apply finish_exact (p := p) careful
+theorem expands_retain {w : Nat} (le : p.window ≤ w) (run : Expands p h ts out) :
+    Expands p (retain w h) ts out := by
   rw [← replay_iff] at run ⊢
   by_cases long : w ≤ h.length
   · rw [← run]
     conv => rhs;rw [← List.take_append_drop (h.length-w) h]
     exact (replay_front _ (retain w h) (by rw [retain_length];omega)).symm
   · rwa [retain,show h.length-w = 0 by omega,List.drop_zero]
+
+/-- The last window of the bytes in front is enough. -/
+theorem finish_retain {w : Nat} (careful : Careful rule) (le : p.window ≤ w)
+    (run : Expands p h ts out) : finish rule (retain w h) ts = out :=
+  finish_exact careful (expands_retain le run)
 
 /-! ## All segments in order -/
 

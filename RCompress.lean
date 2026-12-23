@@ -2758,3 +2758,4 @@ import RCompress.Algorithms.DeferredCopies
 import RCompress.Formats.Brotli.ContextWitness
 import RCompress.Cost.DeferredReplay
 import RCompress.Formats.Brotli.ParallelRead
+import RCompress.Algorithms.DeferredWindows
