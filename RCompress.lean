@@ -2749,3 +2749,9 @@ import RCompress.Cost.ChainFirst
 import RCompress.Cost.ParallelScan
 import RCompress.Cost.TreeWindows
 import RCompress.Cost.CleanChain
+import RCompress.Algorithms.TreeFinder
+import RCompress.Algorithms.ClassSplit
+import RCompress.Algorithms.LaneFinder
+import RCompress.Algorithms.SuffixTree
+import RCompress.Algorithms.CarriedModel
+import RCompress.Formats.LZMA.States
