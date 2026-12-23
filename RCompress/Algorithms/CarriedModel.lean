@@ -319,18 +319,22 @@ def separate (coder : List ((C×Bool)×Prob) → List B) (starts : List (C → P
     (segs : List (List (C×Bool))) : List B :=
   (List.zipWith (fun st seg => coder (trail st seg)) starts segs).flatten
 
-/-- **The parallel encoder writes the serial bytes.** `coder` is any function of the events
-    of one segment and their probabilities. -/
-theorem encode_scan (coder : List ((C×Bool)×Prob) → List B) (t : Bracket (Summary C))
-    (segs : List (List (C×Bool))) (leaves : t.leaves = segs.map summarize) (st : C → Prob) :
-    separate coder (t.scan Summary.mul Summary.act st) segs = serial coder st segs := by
-  rw [scan_starts t segs leaves,serialStarts]
-  clear leaves
+/-- From the serial probabilities every segment gives its part of the serial bytes. `coder` is
+    any function of the events of one segment and their probabilities. -/
+theorem separate_serial (coder : List ((C×Bool)×Prob) → List B) (st : C → Prob)
+    (segs : List (List (C×Bool))) :
+    separate coder (serialStarts st segs) segs = serial coder st segs := by
   induction segs generalizing st with
   | nil => rfl
   | cons seg segs ih =>
-    rw [states,serial,separate,List.zipWith_cons_cons,List.flatten_cons]
+    rw [serialStarts,states,serial,separate,List.zipWith_cons_cons,List.flatten_cons]
     exact congrArg _ (ih _)
+
+/-- **The parallel encoder writes the serial bytes.** -/
+theorem encode_scan (coder : List ((C×Bool)×Prob) → List B) (t : Bracket (Summary C))
+    (segs : List (List (C×Bool))) (leaves : t.leaves = segs.map summarize) (st : C → Prob) :
+    separate coder (t.scan Summary.mul Summary.act st) segs = serial coder st segs := by
+  rw [scan_starts t segs leaves,separate_serial]
 
 omit [DecidableEq C] in
 /-- A state reset is an effect that is known everywhere. The scan needs nothing in front

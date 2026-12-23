@@ -87,6 +87,49 @@ theorem log_part : (M.log st ps).filter (fun x => decide (M.kind x.1 = c)) =
         List.filter_cons_of_neg (by simpa using own),Machine.move,update,
         ite_eq_right fun eq => own eq.symm]
 
+/-! ## Evaluation
+
+States are functions here, and compiled code would compute a state again for every read.
+The two versions below keep the states that are done. They are equal to the definitions
+above, and the compiler uses them. -/
+
+/-- The states of all classes as data. -/
+structure Slots (C S : Type) where
+  get : C → S
+
+namespace Machine
+
+/-- The state of a class from its own items. -/
+def runFast (M : Machine P C S O) (st : C → S) (ps : List P) (c : C) : S :=
+  M.chain (st c) (M.part c ps)
+
+/-- The reports with states that are computed once. -/
+def logSlots (M : Machine P C S O) (st : Slots C S) : List P → List (P × O)
+  | [] => []
+  | p::ps =>
+    let k := M.kind p
+    let s := st.get k
+    let next := M.step s p
+    (p,M.report s p) :: M.logSlots ⟨fun d => if d = k then next else st.get d⟩ ps
+
+def logFast (M : Machine P C S O) (st : C → S) (ps : List P) : List (P × O) :=
+  M.logSlots ⟨st⟩ ps
+
+@[csimp] theorem run_fast : @Machine.run = @Machine.runFast := by
+  funext P C S O _ M st ps c
+  exact run_part
+
+@[csimp] theorem log_fast : @Machine.log = @Machine.logFast := by
+  funext P C S O _ M st ps
+  rw [logFast]
+  induction ps generalizing st with
+  | nil => rfl
+  | cons p ps ih =>
+    rw [log,logSlots,ih]
+    rfl
+
+end Machine
+
 /-- Lists that agree on every class are permutations of each other. -/
 theorem perm_parts {A : Type} (key : A → C) {xs ys : List A}
     (same : ∀ c, xs.filter (fun x => decide (key x = c)) =

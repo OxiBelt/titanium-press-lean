@@ -1,4 +1,4 @@
-import RCompress.Algorithms.CarriedModel
+import RCompress.Algorithms.BoundedEffect
 import RCompress.Algorithms.LaneFinder
 import RCompress.Formats.LZMA.RangeCoder
 
@@ -80,11 +80,15 @@ def tokens (lane : Nat → Lane) (segs : List (Nat × Nat)) : List (List T) :=
 def allEvents (starts : List Q) (tokens : List (List T)) : List (List (E × Bool)) :=
   List.zipWith e.expand starts tokens
 
-/-- The parallel encoder. The two trees combine the effects of the segments. -/
-def parallel (lane : Nat → Lane) (q : Q) (st : E → Prob) (states : Bracket (Q → Q))
-    (probs : Bracket (Summary E)) (segs : List (Nat × Nat)) : List B :=
-  separate e.coder (probs.scan Summary.mul Summary.act st)
-    (e.allEvents (states.scan (fun f g => g ∘ f) (fun f q => f q) q) (e.tokens lane segs))
+/-- The same with the states from a scan. The tree combines the effects of the segments. -/
+def scanned (lane : Nat → Lane) (q : Q) (states : Bracket (Q → Q)) (segs : List (Nat × Nat)) :
+    List (List (E × Bool)) :=
+  e.allEvents (states.scan (fun f g => g ∘ f) (fun f q => f q) q) (e.tokens lane segs)
+
+/-- The parallel encoder. `starts` has the probabilities in front of every segment. -/
+def parallel (lane : Nat → Lane) (q : Q) (states : Bracket (Q → Q)) (starts : List (E → Prob))
+    (segs : List (Nat × Nat)) : List B :=
+  separate e.coder starts (e.scanned lane q states segs)
 
 end Encoder
 
@@ -140,19 +144,19 @@ theorem serial_serves {N : Nat} (inside : s+n ≤ N) :
 
 /-- **The parallel encoder writes the serial bytes.** Lanes start one window before the
     segments that they serve, their workers divide the classes in any way that keeps the order
-    inside every class, and the two scans have trees of any shape. No state is reset between
+    inside every class, and the scan over the states has a tree of any shape. The scan over
+    the probabilities may be any method that finds the serial ones. No state is reset between
     the segments. -/
 theorem parallel_serial {N : Nat} {lane : Nat → Lane} {segs : List (Nat × Nat)}
     (inside : ∀ x ∈ segs, x.1+x.2 ≤ N) (serves : ∀ x ∈ segs, (lane x.1).Serves e x.1 x.2)
-    (q : Q) (st : E → Prob) (states : Bracket (Q → Q)) (probs : Bracket (Summary E))
-    (left : states.leaves = (e.tokens lane segs).map e.effect)
-    (right : probs.leaves = (e.allEvents (states.scan (fun f g => g ∘ f) (fun f q => f q) q)
-      (e.tokens lane segs)).map summarize) :
-    e.parallel lane q st states probs segs = e.serial (e.search (List.range N)) q st segs := by
-  rw [Encoder.parallel,encode_scan e.coder probs _ right]
+    (q : Q) (st : E → Prob) (states : Bracket (Q → Q))
+    (leaves : states.leaves = (e.tokens lane segs).map e.effect) {starts : List (E → Prob)}
+    (found : starts = serialStarts st (e.scanned lane q states segs)) :
+    e.parallel lane q states starts segs = e.serial (e.search (List.range N)) q st segs := by
+  rw [Encoder.parallel,found,separate_serial,Encoder.scanned]
   rw [scan_states (mul := fun f g : Q → Q => g ∘ f) (run := fun f q => f q)
-    (fun _ _ _ => rfl) states q,left]
-  clear left right
+    (fun _ _ _ => rfl) states q,leaves]
+  clear leaves found
   induction segs generalizing q st with
   | nil => rfl
   | cons x segs ih =>
@@ -165,6 +169,17 @@ theorem parallel_serial {N : Nat} {lane : Nat → Lane} {segs : List (Nat × Nat
     rw [Encoder.tokens,List.map_cons,List.map_cons,TreeScan.states,Encoder.allEvents,
       List.zipWith_cons_cons,Carried.serial,Encoder.serial,same]
     exact congrArg _ (next _ _)
+
+/-- The same with a scan over bounded effects, again with a tree of any shape. -/
+theorem parallel_bounded {N : Nat} {lane : Nat → Lane} {segs : List (Nat × Nat)}
+    (inside : ∀ x ∈ segs, x.1+x.2 ≤ N) (serves : ∀ x ∈ segs, (lane x.1).Serves e x.1 x.2)
+    (q : Q) (st : E → Prob) (states : Bracket (Q → Q))
+    (leaves : states.leaves = (e.tokens lane segs).map e.effect) (probs : Bracket (E → Sealed))
+    (effects : probs.leaves = (e.scanned lane q states segs).map condense) :
+    e.parallel lane q states
+      (probs.scan (fun a b c => (a c).mul (b c)) (fun a st c => (a c).act (st c)) st) segs =
+        e.serial (e.search (List.range N)) q st segs :=
+  parallel_serial inside serves q st states leaves (bounded_scan probs _ effects st)
 
 /-! ## The coder of LZMA and the serial decoder -/
 
@@ -265,14 +280,12 @@ theorem chunks_read {g : Syntax S E} (x : S) (st : Option E → Prob) (parts : L
     of all segments back. -/
 theorem parallel_decodes {e : Encoder C T Q (Option E) UInt8} {lane : Nat → Lane}
     {segs : List (Nat × Nat)} (coder : e.coder = chunk) (q : Q) (st : Option E → Prob)
-    (states : Bracket (Q → Q)) (probs : Bracket (Summary (Option E)))
-    (right : probs.leaves = (e.allEvents (states.scan (fun f g => g ∘ f) (fun f q => f q) q)
-      (e.tokens lane segs)).map summarize) (g : Syntax S E) (x : S) (parts : List (List Bool))
-    (bits : e.allEvents (states.scan (fun f g => g ∘ f) (fun f q => f q) q)
-      (e.tokens lane segs) = g.segments x parts) (tail : Bytes) :
-    g.source.chunks (x,st) (parts.map List.length)
-      (e.parallel lane q st states probs segs++tail) = some (parts,tail) := by
-  rw [Encoder.parallel,encode_scan e.coder probs _ right,coder,bits]
+    (states : Bracket (Q → Q)) {starts : List (Option E → Prob)}
+    (found : starts = serialStarts st (e.scanned lane q states segs)) (g : Syntax S E) (x : S)
+    (parts : List (List Bool)) (bits : e.scanned lane q states segs = g.segments x parts)
+    (tail : Bytes) : g.source.chunks (x,st) (parts.map List.length)
+      (e.parallel lane q states starts segs++tail) = some (parts,tail) := by
+  rw [Encoder.parallel,found,separate_serial,coder,bits]
   exact chunks_read x st parts tail
 
 end RCompress.LZMA

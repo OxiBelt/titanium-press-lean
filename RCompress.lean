@@ -2761,3 +2761,4 @@ import RCompress.Formats.LZMA.Units
 import RCompress.Algorithms.UnitCuts
 import RCompress.Cost.LaneSchedule
 import RCompress.Formats.LZMA.Encoder
+import RCompress.Algorithms.BoundedEffect
