@@ -2749,3 +2749,4 @@ import RCompress.Cost.ChainFirst
 import RCompress.Cost.ParallelScan
 import RCompress.Cost.TreeWindows
 import RCompress.Cost.CleanChain
+import RCompress.Algorithms.NewestIndex
