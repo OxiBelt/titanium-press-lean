@@ -2,23 +2,26 @@ import RCompress.Formats.Brotli.ParallelRead
 import RCompress.Algorithms.DirectPackets
 import RCompress.Algorithms.SegmentJobs
 import RCompress.Algorithms.ParseTrim
+import RCompress.Algorithms.RecentPolicy
 
 /-!
 An encoder that several jobs run and whose stream several workers read.
 
-A segment becomes one compressed meta-block. All of its distances are explicit, it has one
-literal tree, and its codes are trained for it alone. An empty last meta-block ends the
-stream. The parse of a segment is any function of the last window of input and of the
-segment. The hash-chain parse of the reference encoder is an instance.
+A segment becomes one compressed meta-block. It has one literal tree, and its codes are
+trained for it alone. An empty last meta-block ends the stream. The parse of a segment is
+any function of the last window of input and of the segment. The hash-chain parse of the
+reference encoder is an instance, and so is every valid parse on a finder with the newest
+positions.
+
+The distance codes are right for every ring in front of the segment. This is the only
+condition on them. `explicit` names every distance by its number. `own` uses a short code
+where the distance has been recorded in the segment itself.
 
 `segment_ahead` proves that a worker without the output in front reads such a meta-block,
 from an unknown ring and at any bit position, and finds the tokens of the parse.
 `stream_jobs` proves that the number of jobs leaves no trace in the stream, `stream_ahead`
 that every meta-block of the stream is read ahead, and `stream_decode` that the formal
-decoder returns the input.
-
-The statements say nothing about the size of the stream. Codes and distances could be
-chosen better, and a segment may also have short codes for its own distances.
+decoder returns the input. The statements say nothing about the size of the stream.
 -/
 namespace RCompress.Brotli.SegmentWriter
 open Wire LZ Encode ReadAhead
@@ -45,49 +48,45 @@ theorem open_ok (lo : 0 < n) (hi : n ≤ 16777216) :
   simp [header,details,openHeader,readLow_emit (by omega : Uniform.extra n < 2^2),
     Nat.ne_of_lt size,readLow_emit fit,valid,Nat.sub_add_cancel lo]
 
-/-- An explicit distance does not depend on the ring. -/
-theorem sees_explicit {code : Nat} (large : 16 ≤ code) : q.sees code = true := by
-  unfold Partial.sees
-  split
-  all_goals first | omega | rw [ite_eq_right (by omega),ite_eq_right (by omega)]
+/-- A code that names the same distance behind every ring refers to a known entry. -/
+theorem sees_right {p : Distances} {i : Index} (right : ∀ r, q.Agrees r → i.Valid p r d) :
+    q.sees i.code = true := by
+  cases seen : q.sees i.code with
+  | true => rfl
+  | false =>
+    obtain ⟨a,b,one,two,_,_,differ⟩ := Partial.short_open (p := p) (extra := i.extra) seen
+    exact absurd ((right a one).2.2.1.trans (right b two).2.2.1.symm) differ
 
 /-- The last packet of a segment has literals only. -/
-theorem glance_tail (valid : Feasible w (.tail xs))
-    (send : Compatible bs ts (explicitPacket mode (.tail xs))) (rest : Bits) :
+theorem glance_tail {hide : Bool} (good : Command.Valid ⟨xs.length,n,hide⟩)
+    (send : Compatible bs ts ⟨xs,n,hide,none⟩) (rest : Bits) :
     glance e (ts.coding mode.params) {} q pos xs.length
-      (wire mode.params bs (explicitPacket mode (.tail xs)) ++ rest) =
-        .done (xs.map .lit,q,{},rest) := by
-  have good : Command.Valid ⟨xs.length,2,false⟩ := Write.fill_valid valid.2
+      (wire mode.params bs ⟨xs,n,hide,none⟩ ++ rest) = .done (xs.map .lit,q,{},rest) := by
   have parsed := Grammar.run_append _ (ending good send e ⟨#[],q.fill {}⟩ mode.params) rest
   unfold glance
   rw [show (instruction e.context (ts.coding mode.params) {} (q.fill {}) 0 0 xs.length).run
-    (wire mode.params bs (explicitPacket mode (.tail xs)) ++ rest) = _ from parsed]
+    (wire mode.params bs ⟨xs,n,hide,none⟩ ++ rest) = _ from parsed]
 
 /-- A packet with a copy. The copy is one token of the scan. -/
-theorem glance_back {len : Nat} (width : legal w) (valid : Feasible w (.back xs d len))
-    (send : Compatible bs ts (explicitPacket mode (.back xs d len))) (room : xs.length+len ≤ k)
-    (near : d ≤ min e.window (pos+xs.length)) (rest : Bits) :
-    ∃ q', glance e (ts.coding mode.params) {} q pos k
-      (wire mode.params bs (explicitPacket mode (.back xs d len)) ++ rest) =
-        .done (xs.map .lit ++ [.copy d len],q',{},rest) := by
-  obtain ⟨positive,bound,short,total⟩ := valid
-  have enough := Nat.le_trans (Nat.le_trans bound (size_bound width)) (Encode.room mode)
-  obtain ⟨index,large⟩ := numeric_ok (p := mode.params) rfl positive enough (q.fill {})
-  have good : Command.Valid ⟨xs.length,len,false⟩ := by
-    simp [Command.Valid]
-    omega
+theorem glance_back {len : Nat} {hide : Bool} {i : Index}
+    (good : Command.Valid ⟨xs.length,len,hide⟩) (send : Compatible bs ts ⟨xs,len,hide,some i⟩)
+    (right : ∀ r, q.Agrees r → i.Valid mode.params r d) (reuse : hide = true → i.code = 0)
+    (positive : 0 < len) (room : xs.length+len ≤ k) (near : d ≤ min e.window (pos+xs.length))
+    (rest : Bits) :
+    glance e (ts.coding mode.params) {} q pos k
+      (wire mode.params bs ⟨xs,len,hide,some i⟩ ++ rest) =
+        .done (xs.map .lit ++ [.copy d len],q.record i.code d,{},rest) := by
+  have index := right _ (Partial.fill_agrees q {})
   obtain ⟨context,spec⟩ := linked (h := ⟨#[],q.fill {}⟩) (show xs.length < k by omega) good send
-    index (by simp) e
+    index reuse e
   have parsed := Grammar.run_append _ spec rest
-  refine ⟨remember q (min e.window (pos+xs.length))
-    ⟨(numeric mode.params d).code,d,len,context⟩,?_⟩
   unfold glance
   rw [show (instruction e.context (ts.coding mode.params) {} (q.fill {}) 0 0 k).run
-    (wire mode.params bs (explicitPacket mode (.back xs d len)) ++ rest) = _ from parsed]
+    (wire mode.params bs ⟨xs,len,hide,some i⟩ ++ rest) = _ from parsed]
   dsimp only
-  rw [ite_eq_left (sees_explicit large)]
+  rw [ite_eq_left (sees_right right)]
   have fit : len ≤ k-xs.length := by omega
-  simp only [effect,Nat.ne_of_gt positive,near,fit,↓reduceIte]
+  simp only [effect,Nat.ne_of_gt index.2.2.2,near,fit,remember,↓reduceIte]
 
 theorem scan_step {c : Coding} {s s' : Categories} {q' q'' : Partial} {bits mid : Bits}
     {us vs : List Token} (positive : 0 < k)
@@ -106,81 +105,169 @@ theorem scan_step {c : Coding} {s s' : Categories} {q' q'' : Partial} {bits mid 
     rw [ite_eq_left (progress_iff.mpr (.inl (by omega))),later]
     rfl
 
-/-- The body of a segment. The scan finds the tokens of the parse. -/
-theorem scan_data (width : legal w) (room : lim.window ≤ e.window)
-    (path : Meaning lim prior ps xs) (valid : ∀ x ∈ ps, Feasible w x)
-    (live : ∀ x ∈ Encode.direct mode ps, Compatible bs ts x) (q : Partial) (rest : Bits) :
+/-- The body of a segment. The packets have to be right behind every ring that agrees with
+    what is known. Then the scan finds the tokens of the parse. -/
+theorem scan_data (room : lim.window ≤ e.window) (path : Meaning lim prior ps xs)
+    {packets : List Packet} (q : Partial)
+    (right : ∀ r, q.Agrees r → ∃ t, Schedule mode.params r ps packets t)
+    (live : ∀ x ∈ packets, Compatible bs ts x) (rest : Bits) :
     ∃ q', scan e (ts.coding mode.params) {} q prior.length xs.length
-      (data mode.params bs (Encode.direct mode ps) ++ rest) =
-        .done (ps.flatMap Phrase.tokens,q',rest) := by
-  induction path generalizing q with
-  | nil h => exact ⟨q,by rw [scan]; rfl⟩
+      (data mode.params bs packets ++ rest) = .done (ps.flatMap Phrase.tokens,q',rest) := by
+  induction path generalizing q packets with
+  | nil h =>
+    obtain ⟨_,sched⟩ := right _ (Partial.fill_agrees q {})
+    cases sched
+    exact ⟨q,by rw [scan]; rfl⟩
   | @literals h xs nonempty =>
-    have send := live _ (List.mem_singleton.mpr rfl)
-    have first := glance_tail (e := e) (q := q) (pos := h.length)
-      (valid _ (List.mem_singleton.mpr rfl)) send rest
-    refine ⟨q,?_⟩
-    have size := extent_literals xs
-    have step := scan_step (vs := []) (q'' := q) (rest := rest) nonempty first (by omega)
-      (by rw [size,Nat.sub_self,scan]; rfl)
-    simpa [Encode.direct,data,Phrase.tokens] using step
+    obtain ⟨_,sched⟩ := right _ (Partial.fill_agrees q {})
+    cases sched with
+    | cons spell later =>
+      cases later
+      cases spell with
+      | @tail _ n hide good =>
+        have first := glance_tail (e := e) (q := q) (pos := h.length) (mode := mode) good
+          (live _ (List.mem_singleton.mpr rfl)) rest
+        have size := extent_literals xs
+        have step := scan_step (vs := []) (q'' := q) (rest := rest) nonempty first (by omega)
+          (by rw [size,Nat.sub_self,scan]; rfl)
+        exact ⟨q,by simpa [data,Phrase.tokens] using step⟩
   | @copy h ins d len block ps ys range produced copy path ih =>
-    obtain ⟨head,tail⟩ := List.forall_mem_cons.mp valid
-    rw [Encode.direct,List.map_cons,List.forall_mem_cons] at live
-    have reach : d ≤ min e.window (h.length+ins.length) := by
-      have := copy.2.1
-      rw [List.length_append] at this
-      exact Nat.le_min.mpr ⟨Nat.le_trans range.1 room,this⟩
-    have fits : ins.length+len ≤ (ins++(block++ys)).length := by
-      simp only [List.length_append]
-      omega
-    obtain ⟨q₁,first⟩ := glance_back (e := e) (q := q) (pos := h.length) width head live.1 fits
-      reach (data mode.params bs (Encode.direct mode ps) ++ rest)
-    obtain ⟨q₂,later⟩ := ih tail live.2 q₁
-    have size : ReadAhead.extent (ins.map Token.lit ++ [Token.copy d len]) = ins.length+len := by
-      rw [extent_append,extent_literals]
-      simp [ReadAhead.extent,Token.size]
-    have positive := range.2.1
-    refine ⟨q₂,?_⟩
-    have step := scan_step (vs := ps.flatMap Phrase.tokens) (q'' := q₂) (rest := rest)
-      (by omega) first (by omega) (by
-        rw [size]
+    obtain ⟨_,sched⟩ := right _ (Partial.fill_agrees q {})
+    cases sched with
+    | @cons _ _ _ _ packet _ qs spell later =>
+      obtain ⟨send,others⟩ := List.forall_mem_cons.mp live
+      cases spell with
+      | @back _ _ _ hide i good index reuse =>
+        have valid (r : Recent) (agree : q.Agrees r) : i.Valid mode.params r d ∧
+            ∃ t, Schedule mode.params (r.record i.code d) ps qs t := by
+          obtain ⟨t,sched⟩ := right r agree
+          cases sched with
+          | cons spell later => cases spell with | back _ index _ => exact ⟨index,t,later⟩
+        have reach : d ≤ min e.window (h.length+ins.length) := by
+          have := copy.2.1
+          rw [List.length_append] at this
+          exact Nat.le_min.mpr ⟨Nat.le_trans range.1 room,this⟩
+        have positive := range.2.1
+        have first := glance_back (e := e) (pos := h.length) good send
+          (fun r agree => (valid r agree).1) reuse positive
+          (show ins.length+len ≤ (ins++(block++ys)).length by
+            simp only [List.length_append]
+            omega) reach (data mode.params bs qs ++ rest)
+        obtain ⟨q',body⟩ := ih (q.record i.code d) (fun r agree => by
+          obtain ⟨r,front,rfl⟩ := Partial.record_back agree
+          exact (valid r front).2) others
+        have size : ReadAhead.extent (ins.map Token.lit ++ [Token.copy d len]) =
+            ins.length+len := by
+          rw [extent_append,extent_literals]
+          simp [ReadAhead.extent,Token.size]
         have front : h.length+(ins.length+len) = (h++ins++block).length := by
           simp only [List.length_append]
           omega
         have back : (ins++(block++ys)).length-(ins.length+len) = ys.length := by
           simp only [List.length_append]
           omega
-        rw [front,back]
-        exact later)
-    simpa [Encode.direct,data,Phrase.tokens] using step
+        have step := scan_step (vs := ps.flatMap Phrase.tokens) (q'' := q') (rest := rest)
+          (by simp only [List.length_append]; omega) first (by omega)
+          (by rw [size,front,back]; exact body)
+        exact ⟨q',by simpa [data,Phrase.tokens] using step⟩
+
+/-! ## Distance codes for every ring in front -/
+
+/-- A choice of packets that is right for every ring in front of the segment. -/
+structure Spelling (w : Nat) (mode : Config) where
+  packets : List Phrase → List Packet
+  right : ∀ ps, (∀ x ∈ ps, Feasible w x) → ∀ r, ∃ t, Schedule mode.params r ps (packets ps) t
+
+/-- Every distance is a number. -/
+def explicit (width : legal w) (mode : Config) : Spelling w mode where
+  packets := Encode.direct mode
+  right _ valid r := direct_ok width valid mode r
+
+/-- The packet that the recent policy of the library takes if its code refers to a known
+    entry, and an explicit distance otherwise. -/
+def choose (mode : Config) (q : Partial) (x : Phrase) : Packet :=
+  let packet := immediate mode (q.fill {}) x
+  match packet.index with
+  | none => packet
+  | some i => if q.sees i.code then packet else explicitPacket mode x
+
+theorem choose_ok (width : legal w) {x : Phrase} (valid : Feasible w x) (mode : Config)
+    {r : Recent} (agree : q.Agrees r) : ∃ t, Spells mode.params r x (choose mode q x) t := by
+  have spell := option_sound (mode := mode) width valid
+    (List.mem_of_mem_head? (immediate_first mode (q.fill {}) x))
+  unfold choose
+  generalize immediate mode (q.fill {}) x = packet at spell ⊢
+  cases spell with
+  | tail good => exact ⟨r,.tail good⟩
+  | @back xs d n hide i good index reuse =>
+    dsimp only
+    split
+    next seen =>
+      obtain ⟨inside,extra,eq,positive⟩ := index
+      have same := Partial.short_fill (p := mode.params) (extra := i.extra) agree seen {}
+      exact ⟨_,.back good ⟨inside,extra,same.symm.trans eq,positive⟩ reuse⟩
+    next => exact explicit_ok width valid mode r
+
+/-- What is known of the ring behind a packet. -/
+def behind (q : Partial) (x : Phrase) (packet : Packet) : Partial :=
+  match x, packet.index with
+  | .back _ d _, some i => q.record i.code d
+  | _, _ => q
+
+def ownPackets (mode : Config) : Partial → List Phrase → List Packet
+  | _, [] => []
+  | q, x::ps => choose mode q x :: ownPackets mode (behind q x (choose mode q x)) ps
+
+theorem own_ok (width : legal w) (mode : Config) (ps : List Phrase)
+    (valid : ∀ x ∈ ps, Feasible w x) {q : Partial} {r : Recent} (agree : q.Agrees r) :
+    ∃ t, Schedule mode.params r ps (ownPackets mode q ps) t := by
+  induction ps generalizing q r with
+  | nil => exact ⟨r,.nil r⟩
+  | cons x ps ih =>
+    obtain ⟨first,others⟩ := List.forall_mem_cons.mp valid
+    obtain ⟨m,spell⟩ := choose_ok width first mode agree
+    have next : (behind q x (choose mode q x)).Agrees m := by
+      generalize choose mode q x = packet at spell ⊢
+      cases spell with
+      | tail => exact agree
+      | back => exact Partial.record_agrees agree
+    obtain ⟨t,later⟩ := ih others next
+    exact ⟨t,.cons spell later⟩
+
+/-- **Short codes inside of a segment.** The first use of a distance names its number. Later
+    ones may refer to it. Nothing refers to a distance in front of the segment. -/
+def own (width : legal w) (mode : Config) : Spelling w mode where
+  packets := ownPackets mode {}
+  right ps valid r := own_ok width mode ps valid (Partial.agrees_unknown r)
+
+variable {S : Spelling w mode}
 
 /-- The meta-block of one segment with n bytes. -/
-def segment (method : Method) (mode : Config) (n : Nat) (ps : List Phrase) : Bits :=
-  let packets := Encode.direct mode ps
-  match train method mode packets with
-  | some x => openHeader n ++ (preludeBits mode x.books ++ data mode.params x.books packets)
+def segment (S : Spelling w mode) (method : Method) (n : Nat) (ps : List Phrase) : Bits :=
+  match train method mode (S.packets ps) with
+  | some x => openHeader n ++
+      (preludeBits mode x.books ++ data mode.params x.books (S.packets ps))
   | none => []
 
 /-- **A segment is read ahead.** A worker with an unknown ring, or with any ring, reads the
     meta-block at any bit position. It needs the number of bytes in front and finds the
     tokens of the parse. -/
-theorem segment_ahead (width : legal w) (room : lim.window ≤ e.window) (ordinary : e.large = false)
+theorem segment_ahead (room : lim.window ≤ e.window) (ordinary : e.large = false)
     (method : Method) (path : Meaning lim prior ps xs) (valid : ∀ x ∈ ps, Feasible w x)
     (size : Write.fits xs) (q : Partial) (bit : Nat) (rest : Bits) :
-    ∃ q', block e bit q prior.length (segment method mode xs.length ps ++ rest) =
+    ∃ q', block e bit q prior.length (segment S method xs.length ps ++ rest) =
       .done (false,ps.flatMap Phrase.tokens,q',rest) := by
-  obtain ⟨_,sched⟩ := direct_ok width valid mode {}
+  obtain ⟨_,sched⟩ := S.right ps valid {}
   obtain ⟨x,hit,ready⟩ := trained method sched
   obtain ⟨ts,described,live⟩ := ready.sends.wire
-  obtain ⟨q',body⟩ := scan_data (e := e) width room path valid live q rest
+  obtain ⟨q',body⟩ := scan_data (e := e) room path q (fun r _ => S.right ps valid r) live rest
   have books := preamble described
   rw [← ordinary] at books
-  have one := Grammar.run_append _ books (data mode.params x.books (Encode.direct mode ps) ++ rest)
+  have one := Grammar.run_append _ books (data mode.params x.books (S.packets ps) ++ rest)
   have flat : (ts.coding mode.params).Flat := coding_flat one rfl
   refine ⟨q',?_⟩
   have head := Grammar.run_append _ (open_ok size.1 size.2)
-    (preludeBits mode x.books ++ (data mode.params x.books (Encode.direct mode ps) ++ rest))
+    (preludeBits mode x.books ++ (data mode.params x.books (S.packets ps) ++ rest))
   unfold segment
   simp only [hit,List.append_assoc]
   unfold ReadAhead.block
@@ -225,11 +312,11 @@ def onFinder (w least K : Nat) (hash : Bytes → Nat)
 variable {gs gs' : List (List Bytes)} {ctx : ContextTables} {src : Sources}
 
 /-- What a job writes for the segment s behind the bytes h. -/
-def piece (P : Parse w) (method : Method) (mode : Config) (h s : Bytes) : Bits :=
-  segment method mode s.length (phrases (P.tokens h s))
+def piece (P : Parse w) (S : Spelling w mode) (method : Method) (h s : Bytes) : Bits :=
+  segment S method s.length (phrases (P.tokens h s))
 
-theorem piece_local (P : Parse w) (method : Method) (mode : Config) :
-    Segments.Local (normal w).size (piece P method mode) :=
+theorem piece_local (P : Parse w) (S : Spelling w mode) (method : Method) :
+    Segments.Local (normal w).size (piece P S method) :=
   fun h s => by rw [piece,piece,P.near]
 
 /-- The tokens of all segments and of the empty meta-block behind them. -/
@@ -261,10 +348,10 @@ theorem tokensOf_spells (P : Parse w) (h : Bytes) (ss : List Bytes) :
     · exact (by decide : 16777216 ≤ 16779333)
 
 /-- Every segment of the serial stream is read ahead. -/
-theorem parts_pieces (width : legal w) (P : Parse w) (method : Method) (mode : Config)
+theorem parts_pieces (P : Parse w) (S : Spelling w mode) (method : Method)
     (h : Bytes) (ss : List Bytes) (size : ∀ s ∈ ss, Write.fits s) (bit : Nat) (fill : Bits) :
     Parts (environment ctx src (normal w)) bit {} h.length
-      (Segments.serial id (piece P method mode) h ss ++ (stop ++ fill)) (tokensOf P h ss) fill := by
+      (Segments.serial id (piece P S method) h ss ++ (stop ++ fill)) (tokensOf P h ss) fill := by
   induction ss generalizing h bit with
   | nil =>
     refine .last (q' := {}) ?_
@@ -274,17 +361,17 @@ theorem parts_pieces (width : legal w) (P : Parse w) (method : Method) (mode : C
   | cons s ss ih =>
     obtain ⟨fits,size⟩ := List.forall_mem_cons.mp size
     have path := converted (P.valid h s)
-    obtain ⟨q',first⟩ := segment_ahead (e := environment ctx src (normal w)) (mode := mode) width
+    obtain ⟨q',first⟩ := segment_ahead (e := environment ctx src (normal w)) (S := S)
       (Nat.le_refl _) rfl method path (eligible path fits.2) fits {} bit
-      (Segments.serial id (piece P method mode) (h++s) ss ++ (stop ++ fill))
+      (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill))
     rw [show (phrases (P.tokens h s)).flatMap Phrase.tokens = P.tokens h s by
       simpa [phrases] using restored [] (P.tokens h s)] at first
     rw [Segments.serial,List.append_assoc]
     refine .more first (.inl rfl) ?_
     have next := ih (h++s) size
-      (bit+((piece P method mode h s ++ (Segments.serial id (piece P method mode) (h++s) ss ++
+      (bit+((piece P S method h s ++ (Segments.serial id (piece P S method) (h++s) ss ++
         (stop ++ fill))).length -
-        (Segments.serial id (piece P method mode) (h++s) ss ++ (stop ++ fill)).length))
+        (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill)).length))
     have place : (h++s).length = h.length+ReadAhead.extent (P.tokens h s) := by
       rw [List.length_append,expands_extent (P.valid h s)]
     rw [place] at next
@@ -294,32 +381,32 @@ theorem parts_pieces (width : legal w) (P : Parse w) (method : Method) (mode : C
 
 /-- The stream of all jobs: the window, their pieces and an empty last meta-block. Each job
     gets the last window of input in front of its segments. -/
-def stream (P : Parse w) (method : Method) (mode : Config) (gs : List (List Bytes)) : Bytes :=
+def stream (P : Parse w) (S : Spelling w mode) (method : Method) (gs : List (List Bytes)) : Bytes :=
   pack ((normal w).wire ++
-    ((Segments.jobs (normal w).size id (piece P method mode) [] gs).flatten ++ stop))
+    ((Segments.jobs (normal w).size id (piece P S method) [] gs).flatten ++ stop))
 
 /-- **The number of jobs leaves no trace.** -/
-theorem stream_jobs (P : Parse w) (method : Method) (mode : Config)
-    (same : gs.flatten = gs'.flatten) : stream P method mode gs = stream P method mode gs' := by
-  rw [stream,stream,Segments.jobs_count (piece_local P method mode) [] same]
+theorem stream_jobs (P : Parse w) (S : Spelling w mode) (method : Method)
+    (same : gs.flatten = gs'.flatten) : stream P S method gs = stream P S method gs' := by
+  rw [stream,stream,Segments.jobs_count (piece_local P S method) [] same]
 
 /-- **Every segment is read ahead.** The meta-blocks of the stream fit together when each of
     them is read from an unknown ring. Their tokens are those of the parse. -/
-theorem stream_ahead (width : legal w) (P : Parse w) (method : Method) (mode : Config)
+theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
     (size : ∀ s ∈ gs.flatten, Write.fits s) :
-    ∃ bs fill, (window false).run (unpack (stream P method mode gs)) = some (normal w,bs) ∧
-      Parts (environment ctx src (normal w)) (8*(stream P method mode gs).length-bs.length) {} 0
+    ∃ bs fill, (window false).run (unpack (stream P S method gs)) = some (normal w,bs) ∧
+      Parts (environment ctx src (normal w)) (8*(stream P S method gs).length-bs.length) {} 0
         bs (tokensOf P [] gs.flatten) fill ∧
       fill.length < 8 ∧ fill = List.replicate fill.length false := by
   let bits := (normal w).wire ++
-    ((Segments.jobs (normal w).size id (piece P method mode) [] gs).flatten ++ stop)
+    ((Segments.jobs (normal w).size id (piece P S method) [] gs).flatten ++ stop)
   let fill := List.replicate (padding bits.length) false
-  have whole : unpack (stream P method mode gs) = (normal w).wire ++
-      (Segments.serial id (piece P method mode) [] gs.flatten ++ (stop ++ fill)) := by
+  have whole : unpack (stream P S method gs) = (normal w).wire ++
+      (Segments.serial id (piece P S method) [] gs.flatten ++ (stop ++ fill)) := by
     rw [stream,unpack_pack,align]
     change bits ++ fill = _
-    simp only [bits,Segments.jobs_serial (piece_local P method mode),List.append_assoc]
-  refine ⟨_,fill,?_,parts_pieces width P method mode [] gs.flatten size _ fill,?_,?_⟩
+    simp only [bits,Segments.jobs_serial (piece_local P S method),List.append_assoc]
+  refine ⟨_,fill,?_,parts_pieces P S method [] gs.flatten size _ fill,?_,?_⟩
   · rw [whole]
     exact window_read (shared := false) (w := normal w) ⟨width.1,width.2⟩ _
   · rw [List.length_replicate]
@@ -328,12 +415,12 @@ theorem stream_ahead (width : legal w) (P : Parse w) (method : Method) (mode : C
   · rw [List.length_replicate]
 
 /-- **The formal decoder returns the input.** -/
-theorem stream_decode (width : legal w) (P : Parse w) (method : Method) (mode : Config)
+theorem stream_decode (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
     (size : ∀ s ∈ gs.flatten, Write.fits s) (plain : (environment ctx src (normal w)).Plain)
     {limit : Nat} (le : gs.flatten.flatten.length ≤ limit) :
-    decode ctx src false limit (stream P method mode gs) = some gs.flatten.flatten := by
+    decode ctx src false limit (stream P S method gs) = some gs.flatten.flatten := by
   obtain ⟨bs,fill,start,parts,fit⟩ :=
-    stream_ahead (ctx := ctx) (src := src) width P method mode size
+    stream_ahead (ctx := ctx) (src := src) width P S method size
   have done := segments_decode (m := {}) (lead := []) plain start .none parts fit
     (tokensOf_spells P [] gs.flatten) (limit := limit) (by simpa using le)
   simpa using done
