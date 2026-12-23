@@ -2749,3 +2749,14 @@ import RCompress.Cost.ChainFirst
 import RCompress.Cost.ParallelScan
 import RCompress.Cost.TreeWindows
 import RCompress.Cost.CleanChain
+import RCompress.Algorithms.MarkedWalk
+import RCompress.Formats.Bzip2.RunTokens
+import RCompress.Formats.Bzip2.RunParts
+import RCompress.Formats.Bzip2.Stream
+import RCompress.Formats.Bzip2.BlockReader
+import RCompress.Formats.Bzip2.Marks
+import RCompress.Formats.Bzip2.Rows
+import RCompress.Formats.Bzip2.Rotations
+import RCompress.Formats.Bzip2.BlockBack
+import RCompress.Formats.Bzip2.Join
+import RCompress.Cost.BlockJobs

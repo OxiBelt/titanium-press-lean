@@ -56,6 +56,7 @@ import Checks.RollingHistory
 import Checks.RollingSplits
 import Checks.Jobs
 import Checks.ParallelDecoding
+import Checks.ParallelBzip2
 
 open RCompress
 
@@ -915,4 +916,5 @@ def main : IO Unit := do
   Checks.rollingSplits
   Checks.jobs
   Checks.parallelDecoding
+  Checks.parallelBzip2
   oracleChecks
