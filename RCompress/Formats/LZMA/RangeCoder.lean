@@ -244,12 +244,13 @@ theorem read_one (wide : Wide R) (fair : w.Fair) (b : Bool) {es : List (Weight �
     rw [ite_eq_right low,digits_add]
 
 /-- **The decoder reads the bits back**, for every model whose weights follow from the bits
-    so far. It ends with the code 0 in front of the bytes that follow the chunk. -/
+    so far. It ends with the code 0 in front of the bytes that follow the chunk, and its
+    model is the one of the encoder. -/
 theorem read_mark (wide : Wide R) (fair : ∀ s, (m.weight s).Fair) (tail : Bytes) :
-    ∃ s' R', m.readMany bits.length s (.facing R (spell R (m.mark s bits)) tail) =
-      some (bits,s',⟨R',0,tail⟩) := by
+    ∃ R', m.readMany bits.length s (.facing R (spell R (m.mark s bits)) tail) =
+      some (bits,bits.foldl m.step s,⟨R',0,tail⟩) := by
   induction bits generalizing s R with
-  | nil => exact ⟨s,R,by simp [Source.mark,Source.readMany,Reader.facing,spell,digits]⟩
+  | nil => exact ⟨R,by simp [Source.mark,Source.readMany,Reader.facing,spell,digits]⟩
   | cons b bits ih =>
     have weights : ∀ (bits : List Bool) (s : S), ∀ e ∈ m.mark s bits, e.1.Fair := by
       intro bits
@@ -261,11 +262,11 @@ theorem read_mark (wide : Wide R) (fair : ∀ s, (m.weight s).Fair) (tail : Byte
         · exact fair s
         · exact ih _ e later
     have one := read_one wide (fair s) b (weights bits (m.step s b)) tail
-    obtain ⟨s',R',more⟩ := ih (s := m.step s b) (choose_wide wide (fair s) b).1
-    refine ⟨s',R',?_⟩
+    obtain ⟨R',more⟩ := ih (s := m.step s b) (choose_wide wide (fair s) b).1
+    refine ⟨R',?_⟩
     dsimp only at one
     rw [List.length_cons,Source.readMany,Source.mark,one]
-    simp only [Option.bind_eq_bind,Option.bind_some,more,Option.pure_def]
+    simp only [Option.bind_eq_bind,Option.bind_some,more,Option.pure_def,List.foldl_cons]
 
 /-- Five bytes hold a number below 2^32 with a zero in front. -/
 theorem start_digits {k v : Nat} (small : v < (2^32-1)*256^k) (tail : Bytes) :
@@ -286,8 +287,8 @@ theorem start_digits {k v : Nat} (small : v < (2^32-1)*256^k) (tail : Bytes) :
 
 /-- **Round trip of a chunk.** The bytes behind the chunk are untouched. -/
 theorem round_trip (fair : ∀ s, (m.weight s).Fair) (s : S) (bits : List Bool) (tail : Bytes) :
-    ∃ r s' R', Reader.start (encode (m.mark s bits)++tail) = some r ∧
-      m.readMany bits.length s r = some (bits,s',⟨R',0,tail⟩) := by
+    ∃ r R', Reader.start (encode (m.mark s bits)++tail) = some r ∧
+      m.readMany bits.length s r = some (bits,bits.foldl m.step s,⟨R',0,tail⟩) := by
   have wide : Wide (2^32-1) := by unfold Wide;omega
   have weights : ∀ e ∈ m.mark s bits, e.1.Fair := by
     induction bits generalizing s with
@@ -297,8 +298,8 @@ theorem round_trip (fair : ∀ s, (m.weight s).Fair) (s : S) (bits : List Bool) 
       rcases List.mem_cons.mp mem with rfl | later
       · exact fair s
       · exact ih _ e later
-  obtain ⟨s',R',read⟩ := read_mark (s := s) (bits := bits) wide fair tail
-  exact ⟨_,s',R',start_digits (spell_inside wide weights) tail,read⟩
+  obtain ⟨R',read⟩ := read_mark (s := s) (bits := bits) wide fair tail
+  exact ⟨_,R',start_digits (spell_inside wide weights) tail,read⟩
 
 /-! ## The encoder of LZMA -/
 
