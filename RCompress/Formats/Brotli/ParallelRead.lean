@@ -5,11 +5,12 @@ import RCompress.Algorithms.DeferredCopies
 /-!
 A whole stream read by several workers.
 
-A worker reads one meta-block from its first bit. It needs the position of this bit,
-which decides the fill bits in front of raw bytes, and the number of output bytes in
-front of the meta-block. It needs neither the output nor the ring of distances. If the
-literal contexts are not flat, or if a distance code refers to an unknown entry, then
-the worker is blocked.
+A worker reads a meta-block from its first bit. It needs the position of this bit, which
+decides the fill bits in front of raw bytes, and the number of output bytes in front of
+the meta-block. It needs neither the output nor the ring of distances. If the literal
+contexts are not flat, or if a distance code refers to an unknown entry, then the worker
+is blocked. A segment may have several meta-blocks. The worker then goes on with the ring
+that it has recorded.
 
 The first meta-blocks may use literal contexts. `Lead` collects them: one worker reads
 them in order from the start of the stream. `Parts` collects what the other workers find
@@ -144,31 +145,37 @@ theorem block_invalid (plain : e.Plain) (agree : q.Agrees h.recent)
 
 /-! ## All meta-blocks -/
 
-/-- What the workers find in consecutive meta-blocks. Each worker starts with an unknown
-    ring, at the bit and at the output position where the meta-block in front ends. The
-    last meta-block of the stream is the last one of the list. -/
-inductive Parts (e : Environment) : Nat → Nat → Bits → List (List Token) → Bits → Prop where
-  | last {bit pos : Nat} {bs rest : Bits} {ts : List Token} {q : Partial} :
-      block e bit {} pos bs = .done (true,ts,q,rest) → Parts e bit pos bs [ts] rest
+/-- What the workers find in consecutive meta-blocks. Each meta-block is read at the bit
+    and at the output position where the one in front of it ends. The first argument of the
+    ring is what the worker knows there. A new worker knows nothing. A worker that goes on
+    to the next meta-block of its segment knows what it has recorded. The last meta-block
+    of the stream is the last one of the list. -/
+inductive Parts (e : Environment) :
+    Nat → Partial → Nat → Bits → List (List Token) → Bits → Prop where
+  | last {bit pos : Nat} {bs rest : Bits} {ts : List Token} {q q' : Partial} :
+      block e bit q pos bs = .done (true,ts,q',rest) → Parts e bit q pos bs [ts] rest
   | more {bit pos : Nat} {bs mid rest : Bits} {ts : List Token} {tss : List (List Token)}
-      {q : Partial} : block e bit {} pos bs = .done (false,ts,q,mid) →
-      Parts e (bit+(bs.length-mid.length)) (pos+extent ts) mid tss rest →
-      Parts e bit pos bs (ts::tss) rest
+      {q q' s : Partial} : block e bit q pos bs = .done (false,ts,q',mid) →
+      s = {} ∨ s = q' → Parts e (bit+(bs.length-mid.length)) s (pos+extent ts) mid tss rest →
+      Parts e bit q pos bs (ts::tss) rest
 
-theorem parts_sequence (plain : e.Plain) (parts : Parts e bit pos bs tss rest)
-    (at_ : pos = h.bytes.size) : ∃ next front, Sequence e bit h next front ∧ bs = front++rest ∧
+theorem parts_sequence (plain : e.Plain) (parts : Parts e bit q pos bs tss rest)
+    (agree : q.Agrees h.recent) (at_ : pos = h.bytes.size) :
+    ∃ next front, Sequence e bit h next front ∧ bs = front++rest ∧
       ∃ out, next.bytes.toList = h.bytes.toList ++ out ∧
         Expands e.limits h.bytes.toList tss.flatten out := by
   induction parts generalizing h with
   | last got =>
-    obtain ⟨next,front,spec,eq,follow⟩ :=
-      block_meta plain (Partial.agrees_unknown h.recent) (by rw [at_]) got
+    obtain ⟨next,front,spec,eq,follow⟩ := block_meta plain agree (by rw [at_]) got
     obtain ⟨out,text,run⟩ := follow.text
     exact ⟨next,front,.last spec,eq,out,text,by simpa using run⟩
-  | @more bit pos bs mid rest ts tss q got _ ih =>
-    obtain ⟨m,a,spec,eq,follow⟩ :=
-      block_meta plain (Partial.agrees_unknown h.recent) (by rw [at_]) got
-    obtain ⟨next,b,later,eq',out,text,run⟩ := ih (h := m) (by rw [follow.size,at_])
+  | @more bit pos bs mid rest ts tss q q' s got ring _ ih =>
+    obtain ⟨m,a,spec,eq,follow⟩ := block_meta plain agree (by rw [at_]) got
+    have known : s.Agrees m.recent := by
+      rcases ring with rfl | rfl
+      · exact Partial.agrees_unknown _
+      · exact follow.ring
+    obtain ⟨next,b,later,eq',out,text,run⟩ := ih (h := m) known (by rw [follow.size,at_])
     obtain ⟨first,head,step⟩ := follow.text
     have used : bs.length-mid.length = a.length := by
       rw [eq,List.length_append,Nat.add_sub_cancel]
@@ -204,7 +211,7 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
     {m : History} {lead : Bits} (plain : (environment ctx d w).Plain)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false) :
     ∃ out, Expands (environment ctx d w).limits m.bytes.toList tss.flatten out ∧
       ∀ limit, m.bytes.size+out.length ≤ limit →
@@ -215,7 +222,8 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
   rw [show 8*xs.length-(lead++bs).length = a.length by omega] at first
   rw [List.length_append] at size
   rw [show 8*xs.length-bs.length = a.length+lead.length by omega] at parts
-  obtain ⟨next,front,spec,rfl,out,text,run⟩ := parts_sequence plain parts rfl
+  obtain ⟨next,front,spec,rfl,out,text,run⟩ :=
+    parts_sequence plain parts (Partial.agrees_unknown _) rfl
   refine ⟨out,run,fun limit le => decode_iff.mpr ⟨by simpa using le,w,a,lead++front,next,wide,
     first.sequence spec,text.symm,?_⟩⟩
   have pad : padding (a++(lead++front)).length = rest.length := by
@@ -255,7 +263,7 @@ theorem segments_decode {ctx : ContextTables} {d : Sources} {shared : Bool} {xs 
     (plain : (environment ctx d w).Plain)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
     (spells : Spells (environment ctx d w).limits m.bytes.toList tss as)
     (le : m.bytes.size+as.flatten.length ≤ limit) :
@@ -275,7 +283,7 @@ theorem parts_settle {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
     {limit : Nat} (plain : (environment ctx d w).Plain) (careful : Deferred.Careful rule)
     (start : (window shared).run (unpack xs) = some (w,lead++bs))
     (first : Lead (environment ctx d w) (8*xs.length-(lead++bs).length) {} m lead)
-    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) m.bytes.size bs tss rest)
+    (parts : Parts (environment ctx d w) (8*xs.length-bs.length) {} m.bytes.size bs tss rest)
     (fill : rest.length < 8 ∧ rest = List.replicate rest.length false)
     (size : buf.length = m.bytes.size+extent tss.flatten) (le : buf.length ≤ limit)
     (front : ∀ i, i < m.bytes.size → buf[i]? = m.bytes.toList[i]?)
