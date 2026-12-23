@@ -191,4 +191,234 @@ theorem cut_count (least : ∀ s ∈ segs, a ≤ s.1) (most : ∀ s ∈ segs, s.
     exact cut_near least most enough lt
   rwa [cuts_length] at this
 
+/-! ## Parts between the cuts -/
+
+variable {A : Type} {opens : A → Bool} {xs : List A}
+
+/-- Cut a list in front of every entry that opens a part. -/
+def parts (opens : A → Bool) : List A → List (List A)
+  | [] => []
+  | x::xs => match parts opens xs with
+    | [] => [[x]]
+    | u::us => if (xs.head?.map opens).getD false then [x]::u::us else (x::u)::us
+
+theorem parts_flatten (opens : A → Bool) (xs : List A) : (parts opens xs).flatten = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [parts]
+    split
+    next none => rw [none] at ih;simp at ih;simp [← ih]
+    next u us eq =>
+      rw [eq] at ih
+      split
+      · rw [List.flatten_cons,ih];rfl
+      · rw [List.flatten_cons,List.cons_append,← List.flatten_cons,ih]
+
+theorem parts_head (opens : A → Bool) (xs : List A) :
+    ∀ u ∈ (parts opens xs).head?, u ≠ [] ∧ u.head? = xs.head? := by
+  cases xs with
+  | nil => intro u mem;contradiction
+  | cons x xs =>
+    intro u mem
+    rw [parts] at mem
+    split at mem
+    · cases mem;simp
+    · split at mem <;> cases mem <;> simp
+
+/-- Every part but the first one starts with an entry that opens it. -/
+theorem parts_open (opens : A → Bool) (xs : List A) :
+    ∀ u ∈ (parts opens xs).tail, u ≠ [] ∧ ∀ x ∈ u.head?, opens x = true := by
+  induction xs with
+  | nil => intro u mem;contradiction
+  | cons x xs ih =>
+    have head := parts_head opens xs
+    rw [parts]
+    split
+    · intro u mem;contradiction
+    next u us eq =>
+      rw [eq] at ih head
+      have first := head u rfl
+      split
+      next cut =>
+        intro v mem
+        rcases List.mem_cons.mp mem with rfl | later
+        · refine ⟨first.1,fun x mem => ?_⟩
+          rw [first.2] at mem
+          rw [Option.mem_def.mp mem] at cut
+          simpa using cut
+        · exact ih v later
+      · exact ih
+
+theorem parts_full (opens : A → Bool) (xs : List A) : ∀ u ∈ parts opens xs, u ≠ [] := by
+  intro u mem
+  cases eq : parts opens xs with
+  | nil => rw [eq] at mem;contradiction
+  | cons v us =>
+    rw [eq] at mem
+    rcases List.mem_cons.mp mem with rfl | later
+    · exact (parts_head opens xs u (by rw [eq];rfl)).1
+    · exact (parts_open opens xs u (by rw [eq];exact later)).1
+
+/-- No entry inside a part opens one. -/
+theorem parts_quiet (opens : A → Bool) (xs : List A) :
+    ∀ u ∈ parts opens xs, ∀ x ∈ u.tail, opens x = false := by
+  induction xs with
+  | nil => intro u mem;contradiction
+  | cons x xs ih =>
+    have head := parts_head opens xs
+    rw [parts]
+    split
+    · intro u mem y inside
+      cases List.mem_singleton.mp mem
+      contradiction
+    next u us eq =>
+      rw [eq] at ih head
+      have first := head u rfl
+      split
+      · intro v mem y inside
+        rcases List.mem_cons.mp mem with rfl | later
+        · contradiction
+        · exact ih v later y inside
+      next no =>
+        intro v mem y inside
+        rcases List.mem_cons.mp mem with rfl | later
+        · obtain ⟨z,rest,rfl⟩ := List.exists_cons_of_ne_nil first.1
+          rw [← first.2] at no
+          rcases List.mem_cons.mp inside with rfl | deep
+          · simpa using no
+          · exact ih _ List.mem_cons_self y deep
+        · exact ih v (List.mem_cons_of_mem _ later) y inside
+
+/-- **Parts are short.** If any g+1 neighbours contain an entry that opens a part, no part
+    has more than g+1 entries. -/
+theorem parts_short (near : ∀ j, j+g < xs.length → true ∈ ((xs.map opens).drop j).take (g+1)) :
+    ∀ u ∈ parts opens xs, u.length ≤ g+1 := by
+  intro u mem
+  refine Nat.le_of_not_lt fun long => ?_
+  obtain ⟨before,behind,split⟩ := List.append_of_mem mem
+  have whole := parts_flatten opens xs
+  rw [split,List.flatten_append,List.flatten_cons] at whole
+  have quiet := parts_quiet opens xs u mem
+  obtain ⟨x,rest,rfl⟩ := List.exists_cons_of_ne_nil (show u ≠ [] by rintro rfl;simp at long)
+  rw [List.length_cons] at long
+  have inside : before.flatten.length+1+g < xs.length := by
+    rw [← whole]
+    simp only [List.length_append,List.length_cons]
+    omega
+  have cut := near _ inside
+  rw [← whole] at cut
+  rw [List.map_append,List.drop_append,
+    List.drop_eq_nil_of_le (by rw [List.length_map];omega),List.length_map,
+    show before.flatten.length+1-before.flatten.length = 1 by omega,List.nil_append,
+    List.cons_append,List.map_cons,List.drop_succ_cons,List.drop_zero,List.map_append,
+    List.take_append_of_le_length (by rw [List.length_map];omega)] at cut
+  obtain ⟨y,member,eq⟩ := List.mem_map.mp (List.mem_of_mem_take cut)
+  rw [quiet y member] at eq
+  contradiction
+
+/-- Put a list in front of the first part, or in front of all parts if there is a cut. -/
+def attach (cut : Bool) (s : List A) : List (List A) → List (List A)
+  | [] => [s]
+  | u::us => if cut then s::u::us else (s++u)::us
+
+theorem parts_attach (x : A) (s : List A) (quiet : ∀ y ∈ s, opens y = false) :
+    parts opens (x::s++xs) =
+      attach ((xs.head?.map opens).getD false) (x::s) (parts opens xs) := by
+  induction s generalizing x with
+  | nil =>
+    rw [List.singleton_append,parts]
+    cases parts opens xs <;> rfl
+  | cons y s ih =>
+    have calm := quiet y List.mem_cons_self
+    rw [List.cons_append,parts,ih y fun z mem => quiet z (List.mem_cons_of_mem _ mem)]
+    simp only [List.cons_append,List.head?_cons,Option.map_some,Option.getD_some,calm]
+    cases parts opens xs with
+    | nil => rfl
+    | cons u us => cases (xs.head?.map opens).getD false <;> rfl
+
+/-- The first entry of a segment opens a part. -/
+def leads (opens : A → Bool) (s : List A) : Bool := (s.head?.map opens).getD false
+
+/-- If only the first entry of a segment can open a part, the parts of all entries are the
+    parts of the segments. -/
+theorem parts_segments (segs : List (List A)) (full : ∀ s ∈ segs, s ≠ [])
+    (quiet : ∀ s ∈ segs, ∀ x ∈ s.tail, opens x = false) :
+    parts opens segs.flatten = (parts (leads opens) segs).map List.flatten := by
+  induction segs with
+  | nil => rfl
+  | cons s segs ih =>
+    have before := ih (fun s mem => full s (List.mem_cons_of_mem _ mem))
+      fun s mem => quiet s (List.mem_cons_of_mem _ mem)
+    obtain ⟨x,s,rfl⟩ := List.exists_cons_of_ne_nil (full s List.mem_cons_self)
+    have next : (segs.flatten.head?.map opens).getD false =
+        (segs.head?.map (leads opens)).getD false := by
+      cases segs with
+      | nil => rfl
+      | cons t segs =>
+        obtain ⟨y,rest,rfl⟩ := List.exists_cons_of_ne_nil
+          (full t (List.mem_cons_of_mem _ List.mem_cons_self))
+        rfl
+    rw [List.flatten_cons,parts_attach x s (quiet _ List.mem_cons_self),before,next,parts]
+    cases parts (leads opens) segs with
+    | nil => simp [attach]
+    | cons u us => cases (segs.head?.map (leads opens)).getD false <;> simp [attach]
+
+/-! ## Units of the budget rule -/
+
+/-- The segments between two cuts. A segment has a size and a loss. -/
+def chunks (num den : Nat) (segs : List (Nat × Nat)) : List (List (Bool × Nat × Nat)) :=
+  parts Prod.fst ((cuts num den 0 0 segs).zip segs)
+
+/-- Bytes of a unit. -/
+def bytes (unit : List (Bool × Nat × Nat)) : Nat := (unit.map fun x => x.2.1).sum
+
+/-- **Units have a bounded size.** With segments of a up to S bytes and losses of at most L
+    bytes, no unit has more than (g+1) S bytes, however long the input is. -/
+theorem chunks_size {S : Nat} (least : ∀ s ∈ segs, a ≤ s.1) (wide : ∀ s ∈ segs, s.1 ≤ S)
+    (most : ∀ s ∈ segs, s.2 ≤ L) (enough : den*L ≤ num*(g*a)) :
+    (∀ u ∈ chunks num den segs, a ≤ bytes u ∧ bytes u ≤ (g+1)*S) ∧
+      ((chunks num den segs).map bytes).sum = (segs.map Prod.fst).sum := by
+  have flags : ((cuts num den 0 0 segs).zip segs).map Prod.fst = cuts num den 0 0 segs :=
+    List.map_fst_zip (by rw [cuts_length];exact Nat.le_refl _)
+  have items : ((cuts num den 0 0 segs).zip segs).map Prod.snd = segs :=
+    List.map_snd_zip (by rw [cuts_length];exact Nat.le_refl _)
+  have long : ((cuts num den 0 0 segs).zip segs).length = segs.length := by
+    rw [List.length_zip,cuts_length,Nat.min_self]
+  have whole := parts_flatten Prod.fst ((cuts num den 0 0 segs).zip segs)
+  constructor
+  · intro u mem
+    have short := parts_short (g := g) (opens := Prod.fst)
+      (xs := (cuts num den 0 0 segs).zip segs)
+      (fun j lt => by rw [flags];exact cut_near least most enough (by omega)) u mem
+    have inside : ∀ x ∈ u, x.2 ∈ segs := fun x inner => by
+      have : x ∈ (parts Prod.fst ((cuts num den 0 0 segs).zip segs)).flatten :=
+        List.mem_flatten.mpr ⟨u,mem,inner⟩
+      rw [whole] at this
+      exact (List.of_mem_zip this).2
+    obtain ⟨x,rest,rfl⟩ := List.exists_cons_of_ne_nil (parts_full _ _ u mem)
+    constructor
+    · rw [bytes,List.map_cons,List.sum_cons]
+      exact Nat.le_trans (least _ (inside x List.mem_cons_self)) (Nat.le_add_right ..)
+    · refine Nat.le_trans ?_ (Nat.mul_le_mul_right S short)
+      generalize x::rest = u at inside
+      clear short mem
+      induction u with
+      | nil => exact Nat.zero_le _
+      | cons x u ih =>
+        have one := wide _ (inside x List.mem_cons_self)
+        have more := ih fun y mem => inside y (List.mem_cons_of_mem _ mem)
+        rw [bytes] at more
+        rw [bytes,List.map_cons,List.sum_cons,List.length_cons,Nat.succ_mul]
+        omega
+  · have sum (us : List (List (Bool × Nat × Nat))) : (us.map bytes).sum = bytes us.flatten := by
+      induction us with
+      | nil => rfl
+      | cons u us ih =>
+        rw [List.map_cons,List.sum_cons,ih,List.flatten_cons,bytes,bytes,bytes,List.map_append,
+          List.sum_append]
+    rw [sum,chunks,whole,bytes]
+    conv => rhs;rw [← items,List.map_map]
+    rfl
+
 end RCompress.UnitCuts

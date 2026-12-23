@@ -1,3 +1,4 @@
+import RCompress.Algorithms.UnitCuts
 import RCompress.Core.PlaceBytes
 
 /-!
@@ -14,7 +15,7 @@ The decoder of a chunk body is a parameter. It may read the whole dictionary sin
 last reset. The module makes no claim about speed.
 -/
 namespace RCompress.LZMA.Units
-open Wire
+open Wire UnitCuts
 
 /-- What a chunk resets. The four levels of a coded chunk are nothing, the state, the state
     with new properties, and all of this with the dictionary. -/
@@ -130,61 +131,24 @@ theorem run_append (as bs : List Chunk) : k.run s (as++bs) = do
 /-! ## Units -/
 
 /-- Cut in front of every chunk that starts a unit. -/
-def units : List Chunk → List (List Chunk)
-  | [] => []
-  | c::cs => match units cs with
-    | [] => [[c]]
-    | u::us => if (cs.head?.map Chunk.opens).getD false then [c]::u::us else (c::u)::us
+def units (cs : List Chunk) : List (List Chunk) := parts Chunk.opens cs
 
 /-- Every unit but the first one starts with a reset. -/
-def Cut : List (List Chunk) → Prop
-  | [] => True
-  | _::us => ∀ u ∈ us, u ≠ [] ∧ ∀ c ∈ u.head?, c.opens = true
+def Cut (us : List (List Chunk)) : Prop :=
+  ∀ u ∈ us.tail, u ≠ [] ∧ ∀ c ∈ u.head?, c.opens = true
 
-theorem units_flatten (cs : List Chunk) : (units cs).flatten = cs := by
-  induction cs with
-  | nil => rfl
-  | cons c cs ih =>
-    rw [units]
-    split
-    next none => rw [none] at ih;simp at ih;simp [← ih]
-    next u us eq =>
-      rw [eq] at ih
-      split
-      · rw [List.flatten_cons,ih];rfl
-      · rw [List.flatten_cons,List.cons_append,← List.flatten_cons,ih]
+theorem units_flatten (cs : List Chunk) : (units cs).flatten = cs := parts_flatten ..
 
-theorem units_head (cs : List Chunk) : ∀ u ∈ (units cs).head?, u ≠ [] ∧ u.head? = cs.head? := by
-  cases cs with
-  | nil => intro u mem;contradiction
-  | cons c cs =>
-    intro u mem
-    rw [units] at mem
-    split at mem
-    · cases mem;simp
-    · split at mem <;> cases mem <;> simp
+theorem units_cut (cs : List Chunk) : Cut (units cs) := fun u mem =>
+  parts_open Chunk.opens cs u mem
 
-theorem units_cut (cs : List Chunk) : Cut (units cs) := by
-  induction cs with
-  | nil => trivial
-  | cons c cs ih =>
-    have head := units_head cs
-    rw [units]
-    split
-    · intro u mem;contradiction
-    next u us eq =>
-      rw [eq] at ih head
-      have first := head u rfl
-      split
-      next opens =>
-        intro v mem
-        rcases List.mem_cons.mp mem with rfl | later
-        · refine ⟨first.1,fun c mem => ?_⟩
-          rw [first.2] at mem
-          rw [Option.mem_def.mp mem] at opens
-          simpa using opens
-        · exact ih v later
-      · exact ih
+/-- A segment of the encoder may consist of many chunks. If only the first one of a segment
+    can reset the dictionary, the units of the decoder are the segments between two cuts of
+    the encoder. -/
+theorem units_segments (segs : List (List Chunk)) (full : ∀ s ∈ segs, s ≠ [])
+    (quiet : ∀ s ∈ segs, ∀ c ∈ s.tail, c.opens = false) :
+    units segs.flatten = (parts (leads Chunk.opens) segs).map List.flatten :=
+  parts_segments segs full quiet
 
 /-- **Units decode on their own.** The serial output is the concatenation of the outputs of
     the units, each from the start state. The serial decoder fails exactly when a unit

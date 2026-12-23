@@ -2759,3 +2759,4 @@ import RCompress.Formats.LZMA.RangeCoder
 import RCompress.Formats.LZMA.Literals
 import RCompress.Formats.LZMA.Units
 import RCompress.Algorithms.UnitCuts
+import RCompress.Cost.LaneSchedule
