@@ -2756,3 +2756,5 @@ import RCompress.Algorithms.PagePlanes
 import RCompress.Algorithms.ThirdPlane
 import RCompress.Formats.LZ4.LinkedParts
 import RCompress.Formats.LZ4.LinkedReports
+import RCompress.Formats.LZ4.SegmentJoin
+import RCompress.Formats.LZ4.BlockWire
