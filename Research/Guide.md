@@ -2775,3 +2775,7 @@ and [journal](Journal.md) cover reproduction and investigation history.
 ## One stream decoded by many workers
 
 - [One DEFLATE stream decoded by many workers](ParallelDecoding.md) proves that symbolic chunks in two byte planes, windows from any prefix scan and any set of start positions give the serial decoder, and bounds the time of the schedule.
+
+## One LZ4 frame on many workers
+
+- [One LZ4 frame on many workers](ParallelLZ4.md) proves that independent and linked blocks decoded alone give the serial bytes, errors and limits, that segments of one block join in any tree, and that a checksum of the whole content bounds the speedup.
