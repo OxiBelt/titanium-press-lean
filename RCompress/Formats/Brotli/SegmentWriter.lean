@@ -17,10 +17,13 @@ The distance codes are right for every ring in front of the segment. This is the
 condition on them. `explicit` names every distance by its number. `own` uses a short code
 where the distance has been recorded in the segment itself.
 
+The segments may follow a lead, which is any chain of meta-blocks. So the first segment
+can use literal contexts and the four distances that every stream starts with.
+
 `segment_ahead` proves that a worker without the output in front reads such a meta-block,
 from an unknown ring and at any bit position, and finds the tokens of the parse.
 `stream_jobs` proves that the number of jobs leaves no trace in the stream, `stream_ahead`
-that every meta-block of the stream is read ahead, and `stream_decode` that the formal
+that every meta-block behind the lead is read ahead, and `stream_decode` that the formal
 decoder returns the input. The statements say nothing about the size of the stream.
 -/
 namespace RCompress.Brotli.SegmentWriter
@@ -373,34 +376,41 @@ theorem parts_pieces (P : Parse w) (S : Spelling w mode) (method : Method)
 
 /-! ## The stream -/
 
-/-- The stream of all jobs: the window, their pieces and an empty last meta-block. Each job
-    gets the last window of input in front of its segments. -/
-def stream (P : Parse w) (S : Spelling w mode) (method : Method) (gs : List (List Bytes)) : Bytes :=
+/-- The stream of all jobs: the window, the lead, the pieces and an empty last meta-block.
+    The lead stands for the bytes h and may be empty. Each job gets the last window of
+    input in front of its segments. -/
+def stream (P : Parse w) (S : Spelling w mode) (method : Method) (h : Bytes) (lead : Bits)
+    (gs : List (List Bytes)) : Bytes :=
   pack ((normal w).wire ++
-    ((Segments.jobs (normal w).size id (piece P S method) [] gs).flatten ++ stop))
+    (lead ++ ((Segments.jobs (normal w).size id (piece P S method) h gs).flatten ++ stop)))
+
+variable {h : Bytes} {lead : Bits}
 
 /-- **The number of jobs leaves no trace.** -/
 theorem stream_jobs (P : Parse w) (S : Spelling w mode) (method : Method)
-    (same : gs.flatten = gs'.flatten) : stream P S method gs = stream P S method gs' := by
-  rw [stream,stream,Segments.jobs_count (piece_local P S method) [] same]
+    (same : gs.flatten = gs'.flatten) :
+    stream P S method h lead gs = stream P S method h lead gs' := by
+  rw [stream,stream,Segments.jobs_count (piece_local P S method) h same]
 
-/-- **Every segment is read ahead.** The meta-blocks of the stream fit together when each of
-    them is read from an unknown ring. Their tokens are those of the parse. -/
+/-- **Every segment is read ahead.** The meta-blocks behind the lead fit together when each
+    of them is read from an unknown ring. Their tokens are those of the parse. -/
 theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
-    (size : ∀ s ∈ gs.flatten, Write.fits s) :
-    ∃ bs fill, (window false).run (unpack (stream P S method gs)) = some (normal w,bs) ∧
-      Parts (environment ctx src (normal w)) (· = {}) (8*(stream P S method gs).length-bs.length)
-        {} 0 bs (tokensOf P [] gs.flatten) fill ∧
+    (size : ∀ s ∈ gs.flatten, Write.fits s) (r : Recent) :
+    ∃ bs fill, unpack (stream P S method h lead gs) = (normal w).wire ++ (lead++bs) ∧
+      (window false).run (unpack (stream P S method h lead gs)) = some (normal w,lead++bs) ∧
+      Parts (environment ctx src (normal w)) (· = {})
+        (8*(stream P S method h lead gs).length-bs.length) r h.length bs
+        (tokensOf P h gs.flatten) fill ∧
       fill.length < 8 ∧ fill = List.replicate fill.length false := by
   let bits := (normal w).wire ++
-    ((Segments.jobs (normal w).size id (piece P S method) [] gs).flatten ++ stop)
+    (lead ++ ((Segments.jobs (normal w).size id (piece P S method) h gs).flatten ++ stop))
   let fill := List.replicate (padding bits.length) false
-  have whole : unpack (stream P S method gs) = (normal w).wire ++
-      (Segments.serial id (piece P S method) [] gs.flatten ++ (stop ++ fill)) := by
+  have whole : unpack (stream P S method h lead gs) = (normal w).wire ++ (lead ++
+      (Segments.serial id (piece P S method) h gs.flatten ++ (stop ++ fill))) := by
     rw [stream,unpack_pack,align]
     change bits ++ fill = _
     simp only [bits,Segments.jobs_serial (piece_local P S method),List.append_assoc]
-  refine ⟨_,fill,?_,parts_pieces P S method [] gs.flatten size _ {} fill,?_,?_⟩
+  refine ⟨_,fill,whole,?_,parts_pieces P S method h gs.flatten size _ r fill,?_,?_⟩
   · rw [whole]
     exact window_read (shared := false) (w := normal w) ⟨width.1,width.2⟩ _
   · rw [List.length_replicate]
@@ -408,30 +418,40 @@ theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (meth
     omega
   · rw [List.length_replicate]
 
-/-- **The formal decoder returns the input.** -/
+/-- **The formal decoder returns the input.** The lead is any chain of meta-blocks of the
+    format. An encoder can use literal contexts and the first ring there. -/
 theorem stream_decode (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
+    {m : History} (first : Lead (environment ctx src (normal w)) (normal w).wire.length {} m lead)
     (size : ∀ s ∈ gs.flatten, Write.fits s) (plain : (environment ctx src (normal w)).Plain)
-    {limit : Nat} (le : gs.flatten.flatten.length ≤ limit) :
-    decode ctx src false limit (stream P S method gs) = some gs.flatten.flatten := by
-  obtain ⟨bs,fill,start,parts,fit⟩ :=
-    stream_ahead (ctx := ctx) (src := src) width P S method size
-  have done := segments_decode (m := {}) (lead := []) plain start .none parts fit
-    (tokensOf_spells P [] gs.flatten) (limit := limit) (by simpa using le)
+    {limit : Nat} (le : m.bytes.size+gs.flatten.flatten.length ≤ limit) :
+    decode ctx src false limit (stream P S method m.bytes.toList lead gs) =
+      some (m.bytes.toList++gs.flatten.flatten) := by
+  obtain ⟨bs,fill,whole,start,parts,fit⟩ := stream_ahead (ctx := ctx) (src := src)
+    (h := m.bytes.toList) (lead := lead) width P S method size m.recent
+  have total := congrArg List.length whole
+  rw [unpack_length,List.length_append] at total
+  rw [Array.length_toList] at parts
+  have done := segments_decode plain start
+    (by rw [show 8*(stream P S method m.bytes.toList lead gs).length-(lead++bs).length =
+      (normal w).wire.length by omega]; exact first) parts fit
+    (tokensOf_spells P m.bytes.toList gs.flatten) (limit := limit) (by simpa using le)
   simpa using done
 
 /-- **The bytes of a decoder with several workers.** Every worker writes the bytes that it
-    knows, and one pass runs the copies that wait. The buffer then holds the input. -/
+    knows behind the bytes h of the lead, and one pass runs the copies that wait. The
+    buffer then holds the input. -/
 theorem stream_settle (P : Parse w) {rule : List Deferred.Cell → Nat → Nat → Bool}
     (careful : Deferred.Careful rule) {buf : Bytes}
-    (len : buf.length = gs.flatten.flatten.length)
+    (len : buf.length = h.length+gs.flatten.flatten.length)
+    (front : ∀ i, i < h.length → buf[i]? = h[i]?)
     (known : ∀ (i : Nat) (b : UInt8),
-      (Deferred.cellsOf rule (tokensOf P [] gs.flatten))[i]? = some (some b) →
-        buf[i]? = some b) :
-    Deferred.settle buf (Deferred.listsOf rule 0 (tokensOf P [] gs.flatten)) =
-      gs.flatten.flatten := by
-  have run := (tokensOf_spells (ctx := contextTables) (src := { staticLists := [] }) P []
+      (Deferred.cellsOf rule (tokensOf P h gs.flatten))[i]? = some (some b) →
+        buf[h.length+i]? = some b) :
+    Deferred.settle buf (Deferred.listsOf rule h.length (tokensOf P h gs.flatten)) =
+      h++gs.flatten.flatten := by
+  have run := (tokensOf_spells (ctx := contextTables) (src := { staticLists := [] }) P h
     gs.flatten).expands
   rw [List.flatten_append,show ([[]] : List Bytes).flatten = [] from rfl,List.append_nil] at run
-  exact Deferred.settle_segments careful run (by simpa using len) (by simp) (by simpa using known)
+  exact Deferred.settle_segments careful run (by simpa using len) front known
 
 end RCompress.Brotli.SegmentWriter

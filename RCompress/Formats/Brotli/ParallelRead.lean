@@ -314,25 +314,27 @@ theorem sequence_parts (plain : e.Plain) {front : Bits} (spec : Sequence e bit h
     (∃ tss, Parts e (fun q => ∃ r, q = .known r) bit h.recent h.bytes.size (front++rest)
       tss rest) ∨
     ∃ (bit' : Nat) (h' : History) (tail : Bits), Sequence e bit' h' next tail ∧
-      tail <:+ front ∧ block e bit' (.known h'.recent) h'.bytes.size (tail++rest) = .blocked := by
+      tail <:+ front ∧ bit'+tail.length = bit+front.length ∧
+      block e bit' (.known h'.recent) h'.bytes.size (tail++rest) = .blocked := by
   induction spec with
   | @last bit h next a spec =>
     by_cases free : block e bit (.known h.recent) h.bytes.size (a++rest) = .blocked
-    · exact .inr ⟨bit,h,a,.last spec,List.suffix_rfl,free⟩
+    · exact .inr ⟨bit,h,a,.last spec,List.suffix_rfl,rfl,free⟩
     · obtain ⟨ts,done,_⟩ := block_known plain spec rest free
       exact .inl ⟨[ts],.last (r := h.recent) ⟨_,rfl⟩ (Partial.front_known _) done⟩
   | @more bit h mid next a b spec later ih =>
     by_cases free : block e bit (.known h.recent) h.bytes.size (a++b++rest) = .blocked
-    · exact .inr ⟨bit,h,a++b,.more spec later,List.suffix_rfl,free⟩
+    · exact .inr ⟨bit,h,a++b,.more spec later,List.suffix_rfl,rfl,free⟩
     · rw [List.append_assoc] at free
       obtain ⟨ts,done,size⟩ := block_known plain spec (b++rest) free
-      rcases ih with ⟨tss,parts⟩ | ⟨bit',h',tail,seq,end_,stuck⟩
+      rcases ih with ⟨tss,parts⟩ | ⟨bit',h',tail,seq,end_,place,stuck⟩
       · refine .inl ⟨ts::tss,?_⟩
         rw [List.append_assoc]
         refine .more (r := h.recent) ⟨_,rfl⟩ (Partial.front_known _) done ?_
         rw [List.length_append,Nat.add_sub_cancel,← size]
         exact parts
-      · exact .inr ⟨bit',h',tail,seq,end_.trans (List.suffix_append ..),stuck⟩
+      · exact .inr ⟨bit',h',tail,seq,end_.trans (List.suffix_append ..),
+          by rw [place,List.length_append,Nat.add_assoc],stuck⟩
 
 /-- Meta-blocks at the start of a stream that one worker reads in order, with the whole
     output in front of them. They may use literal contexts and any distance code. -/
@@ -383,7 +385,8 @@ theorem parts_stream {ctx : ContextTables} {d : Sources} {shared : Bool} {xs : B
 
 /-- **What can stop a parallel decoder.** Let the formal decoder accept a stream of the
     ordinary format. Then workers that wait for the ring read all of its meta-blocks and
-    these fit together, or one meta-block has literal contexts that are not flat. -/
+    these fit together, or such a worker is blocked at one of its meta-blocks. By
+    `block_blocked` this meta-block has literal contexts that are not flat. -/
 theorem decode_parts {ctx : ContextTables} {d : Sources} {shared : Bool} {xs out : Bytes}
     {limit : Nat} (plain : ∀ w, (environment ctx d w).Plain)
     (ok : decode ctx d shared limit xs = some out) :
@@ -391,10 +394,11 @@ theorem decode_parts {ctx : ContextTables} {d : Sources} {shared : Bool} {xs out
       (fill.length < 8 ∧ fill = List.replicate fill.length false) ∧
       ((∃ tss, Parts (environment ctx d w) (fun q => ∃ r, q = .known r)
         (8*xs.length-bs.length) {} 0 bs tss fill) ∨
-      ∃ (bit : Nat) (h : History) (tail : Bits), tail++fill <:+ bs ∧
-        block (environment ctx d w) bit (.known h.recent) h.bytes.size (tail++fill) =
-          .blocked) := by
-  obtain ⟨_,w,a,b,next,wide,spec,_,eq⟩ := decode_iff.mp ok
+      ∃ (h next : History) (tail : Bits), tail++fill <:+ bs ∧ next.bytes.toList = out ∧
+        Sequence (environment ctx d w) (8*xs.length-(tail++fill).length) h next tail ∧
+        block (environment ctx d w) (8*xs.length-(tail++fill).length) (.known h.recent)
+          h.bytes.size (tail++fill) = .blocked) := by
+  obtain ⟨_,w,a,b,next,wide,spec,text,eq⟩ := decode_iff.mp ok
   let fill := List.replicate (padding (a++b).length) false
   have whole : unpack xs = a++(b++fill) := by rw [eq,align,List.append_assoc]
   have size := congrArg List.length whole
@@ -404,10 +408,14 @@ theorem decode_parts {ctx : ContextTables} {d : Sources} {shared : Bool} {xs out
     exact Nat.mod_lt _ (by decide)
   · rw [List.length_replicate]
   · rw [show 8*xs.length-(b++fill).length = a.length by omega]
-    rcases sequence_parts (plain w) spec fill with parts | ⟨bit,h,tail,_,end_,stuck⟩
+    rcases sequence_parts (plain w) spec fill with parts | ⟨bit,h,tail,seq,end_,place,stuck⟩
     · exact .inl parts
     · obtain ⟨head,rfl⟩ := end_
-      exact .inr ⟨bit,h,tail,⟨head,(List.append_assoc ..).symm⟩,stuck⟩
+      have here : 8*xs.length-(tail++fill).length = bit := by
+        simp only [List.length_append] at size place ⊢
+        omega
+      rw [← here] at seq stuck
+      exact .inr ⟨h,next,tail,⟨head,(List.append_assoc ..).symm⟩,text.symm,seq,stuck⟩
 
 /-! ## The segments of a parallel encoder -/
 

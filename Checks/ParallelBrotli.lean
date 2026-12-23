@@ -225,11 +225,13 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
   let legal : Encode.legal 10 := ⟨by decide,by decide⟩
   let own := SegmentWriter.own legal {}
   let mut short := 0
+  let mut sizes : List Nat := []
   for input in [sample 4200 7 11,records 4200] do
     let ss := cut [1200,600,1300] input
     let tokens := SegmentWriter.tokensOf P [] ss
     for S in [SegmentWriter.explicit legal {},own] do
-      let wire := SegmentWriter.stream P S .payload [ss]
+      let wire := SegmentWriter.stream P S .payload [] [] [ss]
+      sizes := sizes++[wire.length]
       verify "larger segments" (decompress codec 4200 wire == some input)
       let .done (tss,_) := workers e 9 wide.wire.length 0 ((unpack wire).drop wide.wire.length)
         | throw <| IO.userError "a larger segment is blocked"
@@ -240,11 +242,15 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
     waiting := waiting+(Deferred.listsOf Deferred.touches 0 tokens).length
     short := short+(tokens.flatMap fun ts => (own.packets (Encode.phrases ts)).filter fun q =>
       q.index.any fun i => i.code < 16).length
+  -- Short codes help in the records and not in the other text.
+  verify "sizes" (match sizes with
+    | [plain,short,plain',short'] => plain < short && short' < plain'
+    | _ => false)
   let input := records 2100
   let ss := cut [600,300,650] input
   for gs in [ss.map ([·]),[[],ss.take 1,ss.drop 1]] do
-    verify "the number of jobs" (SegmentWriter.stream P own .payload gs ==
-      SegmentWriter.stream P own .payload [ss])
+    verify "the number of jobs" (SegmentWriter.stream P own .payload [] [] gs ==
+      SegmentWriter.stream P own .payload [] [] [ss])
     divisions := divisions+1
   -- Segments that use the distances of the segments in front of them.
   let mut starts := 0
@@ -271,17 +277,17 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
   -- The first segment has literal contexts. It is read in order, the others ahead of it.
   let first := SegmentWriter.openHeader 2 ++ ContextWitness.books ++ [true]
   let later := sample 60 9 3
-  let bits := first ++ coded {} none (P.tokens [97,99] later) ++
-    coded {} none (P.tokens ([97,99]++later) input) ++ Brotli.stop
+  let text := [97,99]++later++input
+  let wire := SegmentWriter.stream P own .payload [97,99] first [[later],[],[input]]
+  let bits := (unpack wire).drop wide.wire.length
   verify "contexts in front" (workers e 9 wide.wire.length 0 bits == .blocked &&
     restarted e 9 wide.wire.length {} 0 bits == .blocked)
   let some (false,h,rest) := readMeta e wide.wire.length {} 9 bits
     | throw <| IO.userError "the first segment"
   let .done (tss,_) := workers e 9 (wide.wire.length+first.length) 2 rest
     | throw <| IO.userError "a worker behind contexts"
-  let text := [97,99]++later++input
   verify "workers behind contexts" (h.bytes == #[97,99] && filled h.bytes.toList tss == text &&
-    decompress codec text.length (pack (wide.wire++bits)) == some text)
+    decompress codec text.length wire == some text)
   return (divisions,segments,waiting,short,starts)
 
 /-! ## Reading ahead -/
