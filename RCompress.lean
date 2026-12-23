@@ -2754,3 +2754,4 @@ import RCompress.Algorithms.SegmentJobs
 import RCompress.Formats.Brotli.UnknownRing
 import RCompress.Formats.Brotli.BlindInstruction
 import RCompress.Formats.Brotli.ReadAhead
+import RCompress.Algorithms.DeferredCopies
