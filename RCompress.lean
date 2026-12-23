@@ -2749,3 +2749,14 @@ import RCompress.Cost.ChainFirst
 import RCompress.Cost.ParallelScan
 import RCompress.Cost.TreeWindows
 import RCompress.Cost.CleanChain
+import RCompress.Algorithms.SharedOutput
+import RCompress.Algorithms.PiecePlanes
+import RCompress.Formats.Zstd.Parallel.Offsets
+import RCompress.Formats.Zstd.Parallel.Drafts
+import RCompress.Formats.Zstd.Parallel.Decoder
+import RCompress.Formats.Zstd.Parallel.Tables
+import RCompress.Formats.Zstd.Parallel.Starts
+import RCompress.Core.Restarts
+import RCompress.Formats.Zstd.Parallel.Segments
+import RCompress.Cost.SharedFill
+import RCompress.Formats.Zstd.Parallel.Work
