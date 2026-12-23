@@ -2758,3 +2758,5 @@ import RCompress.Formats.LZ4.LinkedParts
 import RCompress.Formats.LZ4.LinkedReports
 import RCompress.Formats.LZ4.SegmentJoin
 import RCompress.Formats.LZ4.BlockWire
+import RCompress.Checksum.XXH32
+import RCompress.Cost.FrameTime
