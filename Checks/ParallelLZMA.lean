@@ -818,23 +818,29 @@ def streams : IO (Nat × Nat × Nat) := do
 
 /-! ## One chunk behind different windows -/
 
-/-- The chunk of the proof, decoded by the array program and by the proved decoder. The result
-    is the number of windows and the number of different outputs. -/
+/-- The chunks of the proof, decoded by the array program and by the proved decoder for every
+    lc of LZMA2. The result is the number of windows and the largest number of different outputs
+    of one chunk. -/
 def windows : IO (Nat × Nat) := do
-  let some m := Memory.fresh 93 | throw <| IO.userError "properties"
-  let mut seen : List Bytes := []
+  let mut most := 0
   let mut count := 0
-  for length in [1,2,3,4,5,40] do
-    for last in [:256] do
-      let window : Bytes := (List.range (length-1)).map (fun i => UInt8.ofNat (i*i+last))++
-        [UInt8.ofNat last]
-      let out := (decodeBody 65536 m window sample 2).map (·.1)
-      verify "literals behind a window" (literals window 2 sample == out)
-      if let some out := out then
-        if !seen.contains out then seen := out::seen
-      count := count+1
-  verify "the example" (seen.contains [2,128] && seen.contains [2,132])
-  return (count,seen.length)
+  for lc in [:5] do
+    let some m := Memory.fresh (UInt8.ofNat (90+lc)) | throw <| IO.userError "properties"
+    let (chunk,n) := if lc == 0 then (flat,3) else (sample,2)
+    let mut seen : List Bytes := []
+    for length in [1,2,3,4,5,40] do
+      for last in [:256] do
+        let window : Bytes := (List.range (length-1)).map (fun i => UInt8.ofNat (i*i+last))++
+          [UInt8.ofNat last]
+        let out := (decodeBody 65536 m window chunk n).map (·.1)
+        verify "literals behind a window" (behind lc window n chunk == out)
+        if let some out := out then
+          if !seen.contains out.tail then seen := out.tail::seen
+        count := count+1
+    verify "the example" (if lc == 0 then seen.contains [0,32] && seen.contains [0,33]
+      else seen.contains [128] && seen.contains [132])
+    most := max most seen.length
+  return (count,most)
 
 /-! ## Token states and distances -/
 
