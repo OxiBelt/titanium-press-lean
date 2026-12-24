@@ -2760,3 +2760,6 @@ import RCompress.Cost.DeferredReplay
 import RCompress.Formats.Brotli.ParallelRead
 import RCompress.Algorithms.DeferredWindows
 import RCompress.Formats.Brotli.SegmentWriter
+import RCompress.Formats.Brotli.StripeRead
+import RCompress.Formats.Brotli.StripeStream
+import RCompress.Formats.Brotli.StripeWitness
