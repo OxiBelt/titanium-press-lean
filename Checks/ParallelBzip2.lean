@@ -183,9 +183,6 @@ def rows : IO (Nat × Nat × Nat) := do
 
 /-! ## Joined blocks -/
 
-/-- n bits of a number, the most significant one first. -/
-def digits (n v : Nat) : Wire.Bits := (List.range n).map fun i => v.testBit (n-1-i)
-
 /-- Fragments of any length in any order, and checksums in any tree. -/
 def joins : IO Nat := do
   let mut count := 0
@@ -237,8 +234,8 @@ def blockOf (xs : List UInt8) : IO (Wire.Bits × Nat) := do
 
 /-- Blocks as one stream. Their buffers are combined in reverse order. -/
 def stream (level : Nat) (parts : List (Wire.Bits × Nat)) : List UInt8 :=
-  let fragments := [digits 32 (0x425a6830+level)] ++ parts.map Prod.fst ++
-    [digits 48 endMark,digits 32 ((parts.map Prod.snd).foldl merge 0)]
+  let fragments := [fileHeader level]++parts.map Prod.fst++
+    [trailer ((parts.map Prod.snd).foldl merge 0)]
   ((Wire.offsets 0 fragments).reverse.map fun x => embedHigh x.1 x.2).foldl Wire.orBytes []
 
 /-- Hide some bits in a block. Six tables allow selectors with up to five ones, and a
@@ -348,8 +345,68 @@ def archives : IO Tally := do
     if refused then tally := {tally with refused := tally.refused+1}
   return tally
 
-/-- A reader of invented blocks, to test sizes that no small file has. Each block names
-    its length, its size and what is wrong with it. -/
+/-! ## Written files -/
+
+/-- Legal lengths for a few symbols: even ones, the largest ones and two chains. -/
+def shapes (n : Nat) : List (List Nat) :=
+  let chain := (List.range n).map fun i => min (i+1) (n-1)
+  [List.replicate n 8,List.replicate n longest,chain,chain.reverse]
+
+/-- Two to six tables in turn, and up to two groups that nothing uses. -/
+def choice (x : List UInt8) (rows : List Nat) (origin seed : Nat) : Choice :=
+  let size := (usedList (uses x)).length+2
+  let tables := (List.range (2+seed%5)).map fun t => (shapes size)[(seed+t)%4]!
+  let need := ((symbolsOf x rows).length+groupSize-1)/groupSize
+  ⟨rows,origin,tables,(List.range (need+seed%3)).map fun g => (g+seed)%tables.length⟩
+
+/-- Files with every row that holds a text, and with one block for a text. -/
+def variety : List (List Ready) := Id.run do
+  let mut out := []
+  let mut seed := 0
+  for x in (List.range 7).flatMap (strings 2)++(List.range 5).flatMap (strings 3)++
+      [text (tokens (mixed 3))] do
+    let n := x.length
+    let le (i j : Nat) : Bool := decide (rotation x i ≤ rotation x j)
+    let mut bs := []
+    for rows in [(List.range n).mergeSort le,(List.range n).reverse.mergeSort le] do
+      for o in [:n] do
+        if rows[o]! = 0 || (n < 9 && rotation x rows[o]! == x) then
+          for _ in [:2] do
+            bs := (x,choice x rows o seed)::bs
+            seed := seed+1
+    if (expandAll x).2 && !bs.isEmpty then out := bs::out
+  return out
+
+/-- Inputs of the encoder with the sizes of its parts. -/
+def sources : List (List UInt8 × List Nat) :=
+  let lengths := [1,4,5,255,256,259,260,511]
+  ((List.range 8).flatMap (strings 2)).map (·,[5,6,8])++
+    (lengths.flatMap fun a => lengths.map fun b =>
+      (List.replicate a 0++List.replicate b 255,[5,7]))++
+    [(mixed 1,[60,600]),((List.range 400).map fun i => UInt8.ofNat (i*i+i/7),[90,2000])]
+
+/-- Written files give their input back, to one reader and to many. -/
+def written : IO (Nat × Nat) := do
+  let mut blocks := 0
+  let mut files := 0
+  for bs in variety do
+    let file := packHigh (fragments 1 bs).flatten
+    verify "every choice comes back" (decode (bytesOf file) false (read file) none ==
+      .ok (bs.flatMap fun b => (expandAll b.1).1))
+    verify "workers read every choice" (same file false).1
+    blocks := blocks+bs.length
+  for (xs,sizes) in sources do
+    for M in sizes do
+      let file := encode 1 M xs
+      verify "a file comes back" (decode (bytesOf file) false (read file) none == .ok xs)
+      verify "workers read a file" (same file false).1
+      files := files+1
+  return (blocks,files)
+
+/-! ## Sizes that no small file has -/
+
+/-- A reader of invented blocks. Each block names its length, its size and what is wrong
+    with it. -/
 def invented (table : List (Nat × Block Nat)) : Reader Nat := fun limit pos =>
   match table.lookup pos with
   | none => .error .code
@@ -369,7 +426,7 @@ def limits : IO (Nat × Nat) := do
     let mut table : List (Nat × Block Nat) := []
     let mut k := 0
     for (level,n) in [(1+seed%2,2),(9,2),(1,1)] do
-      bits := bits++digits 32 (0x425a6830+level)
+      bits := bits++fileHeader level
       let mut sums := []
       for _ in [:n] do
         bits := bits++digits 48 blockMark
@@ -378,7 +435,7 @@ def limits : IO (Nat × Nat) := do
         bits := bits++digits (b.next-bits.length) 0
         sums := sums++[b.stored]
         k := k+1
-      bits := bits++digits 48 endMark++digits 32 (sums.foldl merge 0)
+      bits := bits++trailer (sums.foldl merge 0)
       bits := bits++digits ((8-bits.length%8)%8) 0
     let input := bytesOf (packHigh bits)
     let read := invented table
@@ -429,6 +486,7 @@ def parallelBzip2 : IO Unit := do
   let (sorted,ties,columns) ← rows
   let orders ← joins
   let t ← archives
+  let (choices,encoded) ← written
   let (subsets,needed) ← limits
   let count ← speeds
   verify "all cases occur" (crossing > 0 && short > 0 && ties > 0 && t.refused > 0 &&
@@ -436,7 +494,8 @@ def parallelBzip2 : IO Unit := do
   IO.println s!"checked {texts} inputs in {blocks} blocks ({crossing} starts inside a run), \
     {chains} sets of chains ({short} short cycles), {sorted} sorted texts ({ties} with ties), \
     {columns} columns, {orders} orders of fragments, {t.reads} reads with answers \
-    ({t.refused} refused, {t.marks} right marks, {t.chance} hidden), {subsets} sets of invented \
-    answers ({needed} streams depend on the limit) and {count} schedules"
+    ({t.refused} refused, {t.marks} right marks, {t.chance} hidden), {choices} blocks with \
+    chosen codes, {encoded} encoded files, {subsets} sets of invented answers ({needed} streams \
+    depend on the limit) and {count} schedules"
 
 end Checks

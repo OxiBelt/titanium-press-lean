@@ -2778,4 +2778,4 @@ and [journal](Journal.md) cover reproduction and investigation history.
 
 ## bzip2 with many workers
 
-- [bzip2 with many workers](ParallelBzip2.md) proves that run reports in any tree, blocks joined at any bit, answers found behind any marks and chains through the sorted rows give the serial results, and bounds the time with a serial front.
+- [bzip2 with many workers](ParallelBzip2.md) proves that run reports in any tree, blocks joined at any bit, answers found behind any marks and chains through the sorted rows give the serial results, that every file written with legal codes is read back, and bounds the time with a serial front.

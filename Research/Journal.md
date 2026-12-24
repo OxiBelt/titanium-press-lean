@@ -23905,3 +23905,12 @@ See the [diagnostic and proof boundary](RollingHistory.md#array-ownership-during
 [Derivation and limits](ParallelBzip2.md).
 
 **Next.** Model the codes of an encoder, so that the round trip covers the bits of a block. Measure how even the chains are on real data, and what a step of the front costs.
+
+## 322 · bzip2 files with any legal codes
+
+**Proof.** An encoder of a block is free in the order of equal rotations, the row that it names, the tables and the table of every group. For every choice that the format allows, the reader gets the block back from its bits, whatever stands around them. The proof follows the format from the bits upwards: numbers and unary codes, the words of a table from the counts of its lengths, groups of 50 symbols, the move-to-front list with its runs, and the front of a block. Together with the results of entry 321, workers that write blocks in any order and workers that read them behind any marks return the input. A plain encoder shows that a legal choice exists for every input and all nine sizes, with tables that leave no word free.
+
+**Evidence.** All 1148 blocks with different rows, tables and unused groups came back, and so did the 897 files of the plain encoder, with one reader and with answers of workers. The reference program returned the right text for each of the 1133 files. A parallel decoder refuses tables with free words, which the format does not forbid, and read all files of the plain encoder.
+[Derivation and limits](ParallelBzip2.md).
+
+**Next.** Measure how even the chains are on real data, and what a step of the front costs. Bound the size of the groups and tables that an encoder finds.

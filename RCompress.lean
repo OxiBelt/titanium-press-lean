@@ -2760,3 +2760,11 @@ import RCompress.Formats.Bzip2.Rotations
 import RCompress.Formats.Bzip2.BlockBack
 import RCompress.Formats.Bzip2.Join
 import RCompress.Cost.BlockJobs
+import RCompress.Formats.Bzip2.BitsAt
+import RCompress.Formats.Bzip2.CodeWords
+import RCompress.Formats.Bzip2.Groups
+import RCompress.Formats.Bzip2.ColumnCode
+import RCompress.Formats.Bzip2.BlockHead
+import RCompress.Formats.Bzip2.BlockWrite
+import RCompress.Formats.Bzip2.FileWrite
+import RCompress.Formats.Bzip2.PlainEncoder

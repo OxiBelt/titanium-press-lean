@@ -13,8 +13,10 @@ one worker returns, refused files included?
 
 They can. For the encoder this holds for every division
 of the input, for the decoder it holds for every set of
-answers that workers have found in advance. What stays
-serial is a constant number of small steps per block. In
+answers that workers have found in advance. Every file
+that workers write with legal codes is read back. What
+stays serial is a constant number of small steps per
+block. In
 a cost model that part gives a ceiling for the speedup at
 a fixed block size, and a tree removes it. Nothing here
 is a measurement, and nothing describes a particular
@@ -28,6 +30,7 @@ implementation.
 | Join blocks | Shifted bit strings | `join_fragments`, `streamSum_tree` |
 | Find blocks | Marks of 48 bits | `blocks_ahead`, `marks_few` |
 | Follow the rows | Chains between marks | `chains_serial`, `visits_once` |
+| Code a block | Tables and their groups | `block_read`, `workers_back` |
 | Write the output | Sums of sizes | `decode_workers`, `blocks_limit` |
 | Schedule | A serial front | `blocks_rate`, `wrong_starts` |
 
@@ -183,6 +186,53 @@ the next row is a permutation for every column, also for
 one that no encoder has written (`rowNext_rows`).
 `unsort_chains` therefore holds for damaged blocks too.
 
+## Whole files
+
+Between the last column and the bits of a block stand
+three more codes: a move-to-front list, digits for the
+runs of its front byte, and Huffman codes. They need
+nothing from other blocks. A round trip needs them all
+the same.
+
+An encoder is free in four things: the order of equal
+rotations, the row that it names for the text, the tables
+and the table of every group of 50 symbols. `Choice` in
+[BlockWrite](../RCompress/Formats/Bzip2/BlockWrite.lean)
+holds these four, and `Choice.Valid` lists what the
+format asks of them. **Theorem.** `block_read` proves for
+every valid choice that the reader gets the block back
+from its bits, whatever stands around them. Its parts are
+the front of a block
+([BlockHead](../RCompress/Formats/Bzip2/BlockHead.lean)),
+the words of a table
+([CodeWords](../RCompress/Formats/Bzip2/CodeWords.lean)),
+the groups
+([Groups](../RCompress/Formats/Bzip2/Groups.lean)) and the
+symbols of the column
+([ColumnCode](../RCompress/Formats/Bzip2/ColumnCode.lean)).
+
+**Theorem.** `workers_back` in
+[FileWrite](../RCompress/Formats/Bzip2/FileWrite.lean) is
+the statement about the whole method. Workers write the
+blocks of the input with any valid choices, and put the
+bits to the sums of the lengths in front of them in any
+order. Other workers read the file behind any marks and
+hand over any part of their answers. The result is the
+input. `serial_back` says the same for one writer and one
+reader. A mistake in the search for good tables can
+therefore cost space, but no data, as long as the tables
+are valid.
+
+A valid choice always exists.
+[PlainEncoder](../RCompress/Formats/Bzip2/PlainEncoder.lean)
+sorts the rotations and gives all symbols nearly the same
+length. **Theorem.** `decode_encode` proves that every
+input comes back from its files, for all nine sizes of a
+stream and for parts from five bytes up to four less than
+this size. `flat_full` proves that its tables have no
+free word. The format does not ask for this, but one of
+the decoders below does.
+
 ## Time in a cost model
 
 The model is that of
@@ -250,6 +300,17 @@ agrees with the serial walk, and 529 of these files are
 refused. Invented blocks with lengths up to 900 000 test
 the size that a stream allows, with 2304 sets of answers.
 
+The writer was tested with 1148 blocks in 236 files. They
+cover ties in two orders, every row that holds a short
+text, two to six tables, code words of one to 20 bits,
+tables with free words and groups that nothing uses. The
+plain encoder wrote 897 files for 321 inputs. All of them
+come back, with one reader and with answers of workers.
+The same 1133 files were given to other programs once.
+bzip2 1.0.8 and pbzip2 1.1.13 return the right texts.
+lbzip2 2.5 refuses the tables with free words. It reads
+all 897 files of the plain encoder, which has none.
+
 ```bash
 set -eo pipefail
 lake build RCompress Audit
@@ -257,9 +318,10 @@ lake test > .lake/bzip2.txt
 grep -F 'checked 861 inputs in 9234 blocks' .lake/bzip2.txt
 grep -F '56529 sets of chains (1766 short cycles)' .lake/bzip2.txt
 grep -F '(529 refused, 8 right marks, 1 hidden)' .lake/bzip2.txt
+grep -F '1148 blocks with chosen codes, 897 encoded files' .lake/bzip2.txt
 ```
 
-The audit covers the 11 new modules. Their theorems depend
+The audit covers the 19 new modules. Their theorems depend
 on `propext`, `Classical.choice` and `Quot.sound` only.
 
 ## Handoff
@@ -304,14 +366,23 @@ else is covered by the theorems.
     answers that nobody takes need a limit for their
     memory, and workers may start only a limited distance
     ahead. `blocks_ahead` covers every such rule.
+11. An encoder may search for its tables as it likes.
+    Every table has a length from 1 to 20 for each symbol,
+    and its words have to fit. Every group names one of
+    the two to six tables, and there are at most 18 002
+    groups. An encoder should leave no word free, because
+    not every decoder accepts that. A decoder has to
+    accept it, because the reference program does.
 
 ## Limits and negative results
 
-The way of a column into the file and back is modeled for
-the decoder only. The move-to-front list, the runs of the
-front byte and the choice of the Huffman codes in an
-encoder are outside this study. They are local to a block
-and do not depend on the number of workers.
+The theorems about files hold for every valid choice and
+say nothing about its quality. How an encoder finds small
+tables and good groups is outside this study, and so is
+the size of a file. This search is local to a block and
+does not depend on the number of workers. The writer is a
+model on lists. It is slow, and a port has to show that
+its own bits are those of a valid choice.
 
 The reader is a transcription of the format as the
 reference program reads it. There is no specification to
