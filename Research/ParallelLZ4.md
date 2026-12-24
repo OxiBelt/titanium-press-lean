@@ -34,7 +34,7 @@ particular implementation.
 | Linked blocks | Two byte planes | `pairs_iff`, `part_exact` |
 | Copies too far | A third plane | `part_full`, `part_late` |
 | Without that plane | A later start | `restart_first`, `linked_exact` |
-| Errors and limits | The first missing byte | `symbol_report`, `linked_three` |
+| Errors and limits | The first missing byte | `symbol_report`, `linked_bounded` |
 | Encode one block | Joined segments | `tree_join`, `block_decodes` |
 | Content checksum | Four lanes | `run_guess`, `checksum_ceiling` |
 | Schedule | Jobs with costs | `block_scales`, `linked_time` |
@@ -60,12 +60,13 @@ are written in any order into a buffer of the length that
 the fold has found. Its content and the stop are the serial
 result.
 
-Two statements save work. `verdict_enough` says that
-reports behind the stop have no influence, so their workers
-can be cancelled. `settle_capped` lets a worker give up
-behind the first byte that exceeds the limit of the whole
-frame, although its report then has the wrong length and no
-error.
+Two statements save work. `settle_enough` says that reports
+behind the stop have no influence, so their workers can be
+cancelled. `settle_capped` lets a worker give up behind the
+first byte that exceeds the limit of the whole frame,
+although its report then has the wrong length and no error.
+So a limit for the output also limits the memory of each
+worker.
 
 A checksum of the stored bytes of each block needs no order
 at all.
@@ -198,6 +199,12 @@ any runs, with errors, with a limit and with a dictionary
 in front of the frame, the fold over the reports gives the
 bytes and the stop of the serial decoder. `linked_two` is
 the same for two planes with a later start.
+
+`linked_bounded` is the statement closest to a program. The
+workers use three planes and stop behind limit + 1 symbols.
+A chain takes the runs in order, turns the symbols into
+bytes with the output in front of them and ends at the
+first error or at the limit. It is the serial decoder.
 
 ## Segments inside one block
 
@@ -395,8 +402,8 @@ else is covered by the theorems.
 2. The fold goes through the reports in the order of the
    stream. It tests the limit before the error of the same
    block. Everything behind the first stop is dropped.
-3. A worker may stop behind limit + 1 bytes and may not stop
-   earlier because of the limit.
+3. A worker may stop behind limit + 1 bytes or symbols and
+   may not stop earlier because of the limit.
 4. Pieces at guessed places move in the order of the stream,
    and a move may overlap itself. Nothing is known about the
    limit before all earlier lengths are known.

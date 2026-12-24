@@ -85,6 +85,8 @@ def frames : IO Tally := do
         verify "serial decoder" ((result.bytes,code result.stop) == loop limit blocks)
         let linked := serialFrom g limit [] blocks
         verify "blocks behind known output" (settle limit (reports g [] blocks) == linked)
+        verify "a chain of capped reports"
+          (serialFrom (fun h b => (g h b).capped limit) limit [] blocks == linked)
         tally := {tally with frames := tally.frames+1}
         match result.stop with
         | none => tally := {tally with complete := tally.complete+1}
@@ -95,6 +97,8 @@ def frames : IO Tally := do
           let rs := runs.map (work f)
           verify "runs of blocks" (settle limit rs == result)
           verify "capped reports" (settle limit (rs.map (Report.capped limit)) == result)
+          verify "reports behind the stop"
+            (result.stop.isNone || settle limit (rs ++ [⟨[1,2,3],some 9⟩]) == result)
           verify "runs behind known output"
             (serialFrom (fun h run => joined (reports g h run)) limit [] runs == linked)
           let slots := deliver (List.replicate rs.length none) (turn (limit%3) (numbered 0 rs))
@@ -210,6 +214,8 @@ def links : IO Links := do
           verify "serial decoder of linked blocks"
             ((result.bytes,code result.stop) == linkedLoop limit dict blocks)
           verify "reports from planes" (settle limit rs == result && settle limit full == result)
+          verify "workers that stop at the limit" (serialFrom
+            (fun h => shortReport p window limit 0 (dict++h)) limit [] (runs.map gather) == result)
           let (size,stop) := verdict limit 0 (rs.map Report.brief)
           verify "parts written in any order" (⟨placeAll (List.replicate size 255)
             (starts 0 (rs.map Report.bytes)).reverse,stop⟩ == result)

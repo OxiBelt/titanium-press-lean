@@ -324,6 +324,23 @@ theorem verdict_enough {xs : List (Nat × Option E)} {n : Nat} {s : Stop E}
         rw [verdict_next over] at stop ⊢
         exact ih stop
 
+/-- **The first stop ends the work.** Whatever the later reports are, the result stays the same. -/
+theorem settle_enough {rs : List (Report E)} {s : Stop E}
+    (stop : (settle limit rs).stop = some s) (more : List (Report E)) :
+    settle limit (rs++more) = settle limit rs := by
+  rw [settle_joined] at stop ⊢
+  rw [settle_joined,joined_append]
+  generalize joined rs = r at stop ⊢
+  obtain ⟨bytes,error⟩ := r
+  cases error with
+  | some e => rfl
+  | none =>
+    by_cases over : limit < bytes.length
+    · have longer : limit < bytes.length+(joined more).bytes.length := by omega
+      simp only [Report.append,Report.cut,List.length_append,over,longer,↓reduceIte]
+      rw [List.take_append_of_le_length (by omega)]
+    · simp [Report.cut,over] at stop
+
 /-- A worker may stop behind the first byte that exceeds the limit of the whole frame. -/
 def Report.capped (limit : Nat) (r : Report E) : Report E :=
   if limit < r.bytes.length then ⟨r.bytes.take (limit+1),none⟩ else r
@@ -387,6 +404,27 @@ theorem settle_capped (limit : Nat) (rs : List (Report E)) :
   obtain ⟨one,two⟩ := same [] rs
   simp only [List.nil_append,List.length_nil] at one two
   rw [settle,settle,one,two]
+
+/-- **A chain over capped reports is the serial decoder.** It stops at the first report that does
+    not fit, so no later one needs the bytes that are missing in it. -/
+theorem serial_capped (f : Bytes → B → Report E) {out : Bytes} (fits : out.length ≤ limit)
+    (blocks : List B) : serialFrom (fun out b => (f out b).capped limit) limit out blocks =
+      serialFrom f limit out blocks := by
+  induction blocks generalizing out with
+  | nil => rfl
+  | cons b bs ih =>
+    rw [serialFrom,serialFrom,write_eq fits,write_eq fits,Report.capped]
+    by_cases over : limit < (f out b).bytes.length
+    · rw [ite_eq_left over,ite_eq_left (by rw [List.length_take];omega),ite_eq_left (by omega)]
+      dsimp only
+      rw [List.take_append,List.take_append,List.take_take,Nat.min_eq_left (by omega)]
+    · rw [ite_eq_right over]
+      by_cases far : limit < out.length+(f out b).bytes.length
+      · rw [ite_eq_left far]
+      · rw [ite_eq_right far]
+        cases (f out b).error with
+        | some e => rfl
+        | none => exact ih (by rw [List.length_append];omega)
 
 /-! ## Reports and bytes in any order -/
 

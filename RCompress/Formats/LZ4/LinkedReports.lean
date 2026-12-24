@@ -269,6 +269,64 @@ theorem ranks_report (small : n ≤ 130816) (le : p.window ≤ n) (legal : ∀ t
   congr 1
   exact List.map_congr_left fun x _ => (seek_rank _ x).symm
 
+/-! ## Workers that stop at the limit -/
+
+/-- A list of symbols of any kind. `good` tells that a symbol is not missing, and `f` gives its
+    byte. Its first `limit + 1` symbols have the capped report of all of them. -/
+theorem capped_codes {A : Type} (good : A → Bool) (f : A → UInt8) (far : E) (e : Option E)
+    {xs : List A} (long : limit < xs.length) :
+    (⟨((xs.take (limit+1)).takeWhile good).map f,
+        if (xs.take (limit+1)).all good then none else some far⟩ : Report E) =
+      Report.capped limit ⟨(xs.takeWhile good).map f,if xs.all good then e else some far⟩ := by
+  have size : (xs.take (limit+1)).length = limit+1 := by rw [List.length_take];omega
+  have split : xs = xs.take (limit+1)++xs.drop (limit+1) := (List.take_append_drop ..).symm
+  generalize xs.take (limit+1) = front at size split ⊢
+  generalize xs.drop (limit+1) = back at split
+  subst split
+  cases clean : front.all good with
+  | true =>
+    have all := List.all_eq_true.mp clean
+    have own := List.takeWhile_append_of_pos (l₂ := []) all
+    rw [List.append_nil,List.takeWhile_nil,List.append_nil] at own
+    have over : limit < (front++back.takeWhile good).length := by rw [List.length_append];omega
+    rw [own,List.takeWhile_append_of_pos all,ite_eq_left rfl,Report.capped]
+    simp only [List.length_map,over,↓reduceIte,Report.mk.injEq,and_true]
+    rw [List.map_append,← size,List.take_left' (List.length_map _)]
+  | false =>
+    have short : (front.takeWhile good).length ≠ front.length := fun eq => by
+      have same := (List.takeWhile_prefix good).eq_of_length eq
+      rw [← same,List.all_takeWhile] at clean
+      contradiction
+    have le := (List.takeWhile_prefix (l := front) good).length_le
+    have under : ¬limit < (front.takeWhile good).length := by omega
+    rw [List.takeWhile_append,ite_eq_right short,List.all_append,clean,Bool.false_and,
+      Report.capped]
+    simp only [List.length_map,under,↓reduceIte,Bool.false_eq_true]
+
+/-- **The limit bounds the memory of a linked part.** A worker with three planes may stop behind
+    `limit + 1` symbols. The report is the capped one, and by `settle_capped` it does the same
+    work in a frame. -/
+theorem ranks_capped (w : Vector UInt8 n) (k : Nat) (far : E) (e : Option E) {vs : List Nat}
+    (long : limit < vs.length) : ranksReport w k far none (vs.take (limit+1)) =
+      (ranksReport w k far e vs).capped limit :=
+  capped_codes (spare n k) (seek w) far e long
+
+theorem present_named (k : Nat) (c : Bytes × Bytes) :
+    present k c = (c.1.zip c.2).all (named k) := by
+  rw [present,← List.map_uncurry_zip_eq_zipWith,List.all_map]
+  rfl
+
+/-- The same for two planes. -/
+theorem planes_capped (w : Vector UInt8 n) (k : Nat) (far : E) (e : Option E) {c : Bytes × Bytes}
+    (long : limit < c.1.length) (same : c.2.length = c.1.length) :
+    planesReport w k far none (c.1.take (limit+1),c.2.take (limit+1)) =
+      (planesReport w k far e c).capped limit := by
+  have run := capped_codes (named k) (fun x => find w x.1 x.2) far e (xs := c.1.zip c.2)
+    (limit := limit) (by rw [List.length_zip];omega)
+  rw [List.zip,List.take_zipWith] at run
+  rw [planesReport,planesReport,present_named,present_named]
+  exact run
+
 /-! ## A frame of linked blocks -/
 
 /-- A block as a list of tokens and the error behind them, if there is one. -/
@@ -415,5 +473,44 @@ theorem linked_three {size : Nat} (far : E) (limit : Nat) (dict : Bytes)
       serialFrom (fun h => blockReport (limits size) far (dict++h)) limit [] runs.flatten :=
   linked_reports _ far (full_report (n := 65535) (by decide) (Nat.le_refl _) far) limit dict runs
     legal
+
+/-- The report of a run whose worker stops behind `limit + 1` symbols. It cannot tell the error
+    of a longer run. -/
+def shortReport (p : Limits) (n limit : Nat) (far : E) (h : Bytes) (b : BlockTokens E) :
+    Report E :=
+  match ranks p n b.1 with
+  | some vs => ranksReport (frame n h) (n-h.length) far (if limit < vs.length then none else b.2)
+      (vs.take (limit+1))
+  | none => ⟨[],some far⟩
+
+theorem short_report (p : Limits) (n limit : Nat) (far : E) (h : Bytes) (b : BlockTokens E) :
+    shortReport p n limit far h b = (fullReport p n far h b).capped limit := by
+  rw [shortReport,fullReport]
+  cases ranks p n b.1 with
+  | none => rfl
+  | some vs =>
+    dsimp only
+    by_cases long : limit < vs.length
+    · rw [ite_eq_left long,ranks_capped _ _ _ b.2 long]
+    · have le := (List.takeWhile_prefix (l := vs) (spare n (n-h.length))).length_le
+      rw [ite_eq_right long,List.take_of_length_le (by omega),Report.capped,ite_eq_right (by
+        rw [ranksReport,List.length_map]
+        omega)]
+
+/-- **One frame of linked blocks in bounded memory.** The workers decode runs of blocks without
+    their history and stop behind `limit + 1` symbols. A chain takes the runs in order, turns
+    the symbols into bytes with the output in front of them and ends at the first error or
+    at the limit. It returns the bytes and the stop of the serial decoder. -/
+theorem linked_bounded {size : Nat} (far : E) (limit : Nat) (dict : Bytes)
+    (runs : List (List (BlockTokens E)))
+    (legal : ∀ run ∈ runs, ∀ b ∈ run, ∀ t ∈ b.1, Legal (limits size) t) :
+    serialFrom (fun h => shortReport (limits size) 65535 limit far (dict++h)) limit []
+        (runs.map gather) =
+      serialFrom (fun h => blockReport (limits size) far (dict++h)) limit [] runs.flatten := by
+  rw [← linked_three far limit dict runs legal,settle_reports,
+    ← serial_capped (fun h => fullReport (limits size) 65535 far (dict++h)) (Nat.zero_le _)]
+  congr 1
+  funext h b
+  exact short_report ..
 
 end RCompress.LZ4
