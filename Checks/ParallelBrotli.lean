@@ -1,7 +1,7 @@
 import Checks.ParallelDecoding
 
 /-! Finders with the newest positions, joined segments, meta-blocks read without the output
-    in front of them, unknown rings, waiting copies and the cost model. -/
+    in front of them, stripes, unknown rings, waiting copies and the cost model. -/
 
 namespace Checks.ParallelBrotli
 open RCompress Wire LZ
@@ -392,6 +392,142 @@ def reading (codec : Standard) : IO (Tally × Nat) := do
     rest.isEmpty && c.litMap == ContextWitness.coder.litMap && decide (¬c.Flat))
   return (t,words)
 
+/-! ## Stripes -/
+
+/-- The codebooks of `ContextWitness` with a second symbol in the first tree. A wrong last byte
+    changes the literals then, but not the number of their bits. -/
+def evenBooks : Bits :=
+  let books := Brotli.ContextWitness.books
+  books.take 88 ++ (low 2 1 ++ low 2 1 ++ low 8 96 ++ low 8 97) ++ books.drop 100
+
+open Brotli Encode in
+/-- A meta-block behind the history `h`, where the stripe starts behind `start` bytes. Kind 0
+    has two literals with contexts, 1 a dictionary word, 2 copies from the stripe and 3 raw
+    bytes. The others break the rules: 4 copies from the stripe in front, and 5 uses the last
+    distance, which can be one of the stripe in front. -/
+def metaBlock (codec : Standard) (kind seed start : Nat) (h : History) (bit : Nat) : Bits :=
+  let text := h.bytes.toList
+  let parse := (SegmentWriter.reference 10 3 512 8).tokens
+  match kind with
+  | 0 =>
+    let few := seed%2 == 0 && (h.prior 1).toNat%64 == 0
+    SegmentWriter.openHeader false 2 ++ (if seed%2 == 0 then ContextWitness.books else evenBooks) ++
+      (if few then [seed%3 == 0] else [seed%3 == 0,seed%5 == 0])
+  | 1 =>
+    let index := seed%1024
+    let size := ((lookup 4 (ordinary codec).staticLists index).getD []).length
+    let distance := min wide.size (text.length+2)+1+index
+    written {} (2+size) [⟨[65,66],4,false,some (numeric (Config.params {}) distance)⟩]
+  | 2 => coded {} none (parse (text.drop start) (sample 210 seed 3))
+  | 3 => SegmentWriter.rawSegment (sample (seed%5+1) seed 200 ++ [UInt8.ofNat (seed%2*64)]) bit
+  | 4 => coded {} none (parse text ((text.take start).drop (start-40)))
+  | _ => written {} 5 [⟨[67],4,false,some ⟨0,0⟩⟩]
+
+open Brotli in
+/-- A stream with a list of kinds for every stripe, the claims of its markers and its text.
+    The formal reader gives the history behind every meta-block. -/
+def striped (codec : Standard) (seed : Nat) (plan : List (List Nat)) :
+    Option (Bytes × List Stripe.Part × Bytes) := do
+  let e := environment codec.context (ordinary codec) wide
+  let mut h : History := {}
+  let mut bits : Bits := wide.wire
+  let mut parts : List Stripe.Part := []
+  let mut s := seed
+  for kinds in plan do
+    let (start,front) := (h.bytes.size,bits.length)
+    let claim := Stripe.Claim.of h.bytes.toList
+    for kind in kinds do
+      s := roll s
+      let piece := metaBlock codec kind (s/65536) start h bits.length
+      let (false,next,[]) ← readMeta e bits.length h 100000 piece | none
+      h := next
+      bits := bits++piece
+    let m := Stripe.Claim.of h.bytes.toList
+    bits := bits++Meta.chunk false bits.length [UInt8.ofNat m.pos,m.older,m.newest]
+    parts := parts++[⟨claim,bits.length-front⟩]
+  return (pack (bits++Brotli.stop),parts,h.bytes.toList)
+
+structure Stripes where
+  streams : Nat := 0
+  stripes : Nat := 0
+  /-- Wrong claims and streams that break a rule. The workers are not accepted. -/
+  refused : Nat := 0
+  /-- Results that are wrong if the two claimed bytes are not compared. -/
+  loose : Nat := 0
+  /-- Damaged streams whose workers are accepted, and those with an error. -/
+  damaged : Nat := 0
+  errors : Nat := 0
+
+open Brotli in
+/-- Workers with the guarded reader against the formal decoder, for right and wrong claims
+    and for damaged streams. -/
+def stripes (codec : Standard) : IO Stripes := do
+  let fast (fits : Stripe.Claim → Stripe.Claim → Bool) :=
+    Stripe.fast fits codec.context (ordinary codec) false
+  -- The parallel decoder and the serial one.
+  let same (limit : Nat) (parts : List Stripe.Part) (wire : Bytes) : Bool :=
+    Stripe.parallel Stripe.equal codec.context (ordinary codec) false limit parts wire ==
+      decompress codec limit wire
+  let mut t : Stripes := {}
+  for (seed,plan) in [(1,[[3],[0,2],[0,1]]),(2,[[0,3],[0,1,2],[2,1]]),(3,[[2,3],[0],[0,3],[0,2]]),
+      (4,[[2,2,1],[1,2,2],[2,1,0,2],[0,1]]),(5,[[3],[],[0,3,0],[1,1]]),(6,[[0,2,3,1]]),
+      (7,[[2,3],[0,4]]),(8,[[2,3],[0,2],[3,5]]),(9,[[2],[2,5],[0,1]]),(10,[[3,5],[0,2]])] do
+    let some (wire,parts,text) := striped codec seed plan
+      | throw <| IO.userError "a stream with stripes"
+    let n := text.length
+    verify "text of the stripes" (decompress codec n wire == some text)
+    -- The first stripe may use the ring that every stream starts with, and the ninth plan sets
+    -- the last distance in the same stripe.
+    let tame := !(plan.drop 1).any fun kinds => kinds.contains 4 || kinds.head? == some 5 ||
+      kinds == [3,5]
+    verify "workers of the stripes" (fast Stripe.equal n parts wire ==
+      if tame then some text else none)
+    verify "limit" (fast Stripe.equal (n-1) parts wire == none && same (n-1) parts wire)
+    verify "one worker" (fast Stripe.equal n [⟨{},0⟩] wire == some text)
+    t := {t with
+      streams := t.streams+1
+      stripes := t.stripes+plan.length
+      refused := t.refused+(if tame then 0 else 1)}
+    for i in [1:parts.length] do
+      for change in [fun p : Stripe.Part => {p with claim.newest := p.claim.newest+1},
+          fun p => {p with claim.newest := p.claim.newest+64-p.claim.newest%64},
+          fun p => {p with claim.older := p.claim.older+1},
+          fun p => {p with claim.pos := p.claim.pos+1},
+          fun p => {p with claim.pos := p.claim.pos-1}] do
+        let wrong := parts.modify i change
+        if wrong != parts then
+          verify "wrong claim" (fast Stripe.equal n wrong wire == none && same n wrong wire)
+          t := {t with refused := t.refused+1}
+          if (fast Stripe.loose n wrong wire).any (· != text) then
+            t := {t with loose := t.loose+1}
+      for by_ in [1,8,40] do
+        let wrong := parts.modify (i-1) fun p => {p with bits := p.bits+by_}
+        verify "wrong length" (fast Stripe.equal n wrong wire == none && same n wrong wire)
+        t := {t with refused := t.refused+1}
+    for j in [:40] do
+      let bent := wire.modify (j*wire.length/40) (· ^^^ UInt8.ofNat (2^((j*5+seed)%8)))
+      let serial := decompress codec (n+9) bent
+      verify "damaged stripes" (Stripe.parallel Stripe.equal codec.context (ordinary codec) false
+        (n+9) parts bent == serial)
+      if (fast Stripe.equal (n+9) parts bent).isSome then t := {t with damaged := t.damaged+1}
+      if serial.isNone then t := {t with errors := t.errors+1}
+  -- The proved encoder.
+  let legal : Encode.legal 10 := ⟨by decide,by decide⟩
+  let C : SegmentWriter.Choices 10 {} := {
+    parse := SegmentWriter.reference 10 3 512 8
+    spelling := SegmentWriter.own legal {}
+    store := fun s x => decide (8*s.length+32 < x.length)}
+  let mark (h : Bytes) (n : Nat) : Bytes := [UInt8.ofNat h.length,UInt8.ofNat n]
+  for (n,input) in [(3100,sample 3100 3 6),(2600,records 2600),(900,sample 900 8 250)] do
+    let gs := [cut [400,300] (input.take 1200),cut [200] ((input.drop 1200).take 900),
+      cut [] (input.drop 2100)]
+    let wire := Stripe.written C mark gs
+    let parts := Stripe.marks C mark [] wide.wire.length gs
+    verify "encoder for stripes" (fast Stripe.equal n parts wire == some input &&
+      decompress codec n wire == some input)
+    t := {t with streams := t.streams+1, stripes := t.stripes+gs.length}
+  return t
+
 /-! ## Unknown rings -/
 
 open Brotli Partial in
@@ -552,19 +688,23 @@ def parallelBrotli : IO Unit := do
   let (rows,uneven,skipped) ← finders
   let (divisions,segments,waiting,short,starts) ← jobs codec
   let (t,words) ← reading codec
+  let marked ← stripes codec
   let (read,open_) ← rings
   let w ← copies
   let count ← schedules
   verify "all outcomes occur" (uneven > 0 && skipped > 0 && waiting > 0 && short > 0 &&
-    starts > 0 && t.done > 0 && t.blocked > 0 && t.invalid > 0 && words > 0 && read > 0 &&
-    open_ > 0 && w.order > 0 && w.careless > 0 && 0 < w.chain && w.chain < w.copies)
+    starts > 0 && t.done > 0 && t.blocked > 0 && t.invalid > 0 && words > 0 &&
+    marked.loose > 0 && marked.damaged > 0 && marked.errors > 0 && read > 0 && open_ > 0 &&
+    w.order > 0 && w.careless > 0 && 0 < w.chain && w.chain < w.copies)
   IO.println s!"checked {rows} finder rows ({uneven} uneven grids, {skipped} histories with \
     skipped positions), {divisions} job divisions of {segments} Brotli segments ({waiting} \
     waiting copies, {short} short codes, {starts} read again with the ring), \
     {t.done+t.blocked+t.invalid} meta-blocks ahead ({t.blocked} blocked, {t.invalid} \
-    invalid, {words} words that depend on the position), {read} code lists behind unknown \
-    rings ({open_} open), {w.lists} drafts ({w.copies} waiting copies, {w.chain} for the \
-    next window, {w.order} lists wrong in reverse, {w.careless} without the test of own \
-    bytes) and {count} schedules"
+    invalid, {words} words that depend on the position), {marked.stripes} stripes of \
+    {marked.streams} streams ({marked.refused} refused, {marked.loose} wrong without the test \
+    of two bytes, {marked.damaged} accepted after damage, {marked.errors} with an error), \
+    {read} code lists behind unknown rings ({open_} open), {w.lists} drafts ({w.copies} \
+    waiting copies, {w.chain} for the next window, {w.order} lists wrong in reverse, \
+    {w.careless} without the test of own bytes) and {count} schedules"
 
 end Checks
