@@ -694,6 +694,33 @@ def times : IO Nat := do
         count := count+1
   return count
 
+/-! ## One number for a symbol -/
+
+/-- Streams in a window of 300 bytes, whose 257 oldest positions share a number, in runs of
+    several lengths. Counts the windows that come from the numbers, those that have to come
+    from the output, and the streams that end with an error. -/
+def numbers : IO (Nat × Nat × Nat) := do
+  let p : Limits := ⟨300,4,60⟩
+  let mut own := 0
+  let mut shared := 0
+  let mut failed := 0
+  for seed in [:24] do
+    let h := noise ([0,40,300,333][seed%4]?.getD 0) (seed+1)
+    -- The 43 newest positions have numbers of their own.
+    let reach := if seed%8 < 4 then 300 else 43
+    let ts := tokensOf reach 60 24 (seed*7919+5) h.size (seed%6 == 0)
+    let serial := (plain h ts).map (·.toList)
+    if serial.isNone then failed := failed+1
+    for mask in [0,0x800,0x8080,0x888888] do
+      let runs := runsOf mask ts
+      verify "windows from numbers"
+        (second p h.size (frame 300 h.toList) runs == serial)
+      for run in runs do
+        if let some cs := codes p 300 run then
+          verify "numbers of two bytes" (cs.all (· < 65536))
+          if 256 ∈ codeTail 300 cs then shared := shared+1 else own := own+1
+  return (own,shared,failed)
+
 end Checks.ParallelLZ4
 
 namespace Checks
@@ -707,13 +734,16 @@ def parallelLZ4 : IO Unit := do
   let probes ← checksums
   reference
   let schedules ← times
+  let (own,shared,failed) ← numbers
   verify "all outcomes occur" (t.complete > 0 && t.limited > 0 && t.failed > 0 && t.placed > 0 &&
     t.moved > 0 && l.restarts > 0 && l.missing > 0 && l.limited > 0 && l.complete > 0 && near > 0 &&
-    far > 0 && later > 0 && j.bare > 0 && j.flush > 0 && j.broken > 0)
+    far > 0 && later > 0 && j.bare > 0 && j.flush > 0 && j.broken > 0 && own > 0 && shared > 0 &&
+    failed > 0)
   IO.println s!"checked {t.frames} block frames ({t.limited} end at the limit, {t.failed} with an \
     error, {t.moved} block lists move), {l.streams} linked frames ({l.missing} with a copy in \
     front of the stream), {near+far} distances at the cut-off ({far} too far), {later} later \
     starts with {serial} serial bytes, {j.blocks} joined blocks ({j.bare} segments without \
-    copies, {j.flush} without a tail), {probes} checksum lanes and {schedules} schedules"
+    copies, {j.flush} without a tail), {probes} checksum lanes, {schedules} schedules, \
+    {own} windows from single numbers and {shared} with a shared one"
 
 end Checks

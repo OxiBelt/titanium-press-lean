@@ -34,6 +34,7 @@ particular implementation.
 | Linked blocks | Two byte planes | `pairs_iff`, `part_exact` |
 | Copies too far | A third plane | `part_full`, `part_late` |
 | Without that plane | A later start | `restart_first`, `linked_exact` |
+| Windows alone | One number per symbol | `window_codes`, `linked_codes` |
 | Errors and limits | The first missing byte | `symbol_report`, `linked_bounded` |
 | Encode one block | Joined segments | `tree_join`, `block_decodes` |
 | Content checksum | Four lanes | `run_guess`, `checksum_ceiling` |
@@ -178,6 +179,33 @@ none.
 
 An encoder that uses no distance above 65280 makes every
 sequence boundary a good start. That is `short_starts`.
+
+## One number for each symbol
+
+The planes keep every symbol of a part. A worker that looks
+only for the next window can do with less. It moves one
+number of two bytes for each symbol and keeps the last
+65536 of them. A byte is its value. A position above 256 is
+its own number, counted from the oldest of 65536 places. The
+257 oldest positions share the number 256.
+
+[WindowCodes](../RCompress/Formats/LZ4/WindowCodes.lean)
+shows when that is enough. **Theorem.** By `window_codes`
+one lookup for each of the last numbers gives the window
+behind the part, unless the shared number is among them. The
+table is the window in front of the part with the byte
+values in its first 256 places. By `window_known` that
+window does not matter when all numbers are bytes.
+
+The output comes from a second pass, in which the serial
+decoder decodes every part behind its window.
+**Theorem.** `linked_codes` proves that both passes together
+are the serial decoder for every division into parts. After
+a part with the shared number at its end, the next one waits
+for the output. So the test decides about the time and never
+about a byte. The price is a second pass over almost every
+part. The first pass needs no memory that grows with the
+part, and it reports no errors.
 
 ## Where a linked part stops
 
@@ -368,6 +396,12 @@ Generated text is parsed as a whole or in segments of 1 to
 segment follows the end rules, 104 of 180 blocks break
 them.
 
+In a window of 300 bytes, streams are cut into parts of
+several lengths and decoded in two passes. All 96 results
+agree with a separate loop. Of the windows 38 follow from
+the numbers, and 274 have a shared one and come from the
+output.
+
 The hash agrees with six known values. The maps of 84 lists
 of 1 to 300 words are not affine. A block of the lz4 command
 line program gives its text back, and the model writes the
@@ -385,9 +419,10 @@ grep -F 'checked 3074 block frames (2391 end at the limit' .lake/lz4.txt
 grep -F '14400 linked frames (512 with a copy in front of the stream)' .lake/lz4.txt
 grep -F '52 distances at the cut-off (15 too far), 104 later starts' .lake/lz4.txt
 grep -F '540 joined blocks (33162 segments without copies' .lake/lz4.txt
+grep -F '38 windows from single numbers and 274 with a shared one' .lake/lz4.txt
 ```
 
-The audit covers the 11 new modules. Their theorems depend
+The audit covers the 12 new modules. Their theorems depend
 on `propext`, `Classical.choice` and `Quot.sound` only.
 
 ## Handoff
