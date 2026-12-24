@@ -406,6 +406,19 @@ theorem fill_serial (h : Bytes) (f : Nat → Nat) (is : List (Item Nat)) :
   simp only [glance_value] at map
   exact map.symm
 
+/-- **Numbers for marks.** A worker may write numbers of any kind instead of marks. A table
+    has to give every literal back, and for a number that stands for a position the byte
+    there. Then it gives the serial output. The table may be filled after the worker has
+    ended, and several workers may share this. -/
+theorem numbers_serial {ν : Type} (h : Bytes) (table : ν → UInt8) (plain : UInt8 → ν)
+    (see : Nat → Nat → ν) (literals : ∀ b, table (plain b) = b)
+    (found : ∀ i q, table (see i q) = byteAt h q) (is : List (Item Nat)) :
+    (solo plain see h.length [] is).map table = serial h is := by
+  have map := solo_map (lit := plain) (see := see) (start := h.length) table [] is
+  have same : table ∘ plain = id := funext literals
+  simp only [found,same,List.map_nil] at map
+  exact map.symm
+
 /-- The private execution reads no byte at or behind its frontiers. It can run while the
     rest of the output does not exist. -/
 theorem draft_early {early final : Nat → UInt8} {f : Nat → Nat}

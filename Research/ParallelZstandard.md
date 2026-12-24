@@ -187,6 +187,28 @@ influence. The common reason is naturality, as in the
 study of DEFLATE. A copy moves symbols and never looks at
 them, and `solo_map` states what follows from that.
 
+## Numbers and a list
+
+The Rust library names the bytes in a simpler way than
+the two planes of the next section. A group writes numbers
+with 16 bits. The numbers below 256 are the literals. A
+copy from in front of the group takes a new number for
+each of its bytes, and a list notes the position that
+each number stands for. When the numbers run out, the rest
+of the group goes on as a group of its own, which
+`serial_append` allows.
+
+**Theorem.** `numbers_serial` proves that the list turns
+the numbers into the serial output. It has to give every
+literal back, and for each number the byte at its
+position. This is naturality again, with numbers for
+symbols. Nothing is asked about the order in which the
+entries of the list are found, or by whom. The byte at a
+position in an earlier group follows from the numbers and
+the list of that group. So the lists can be completed
+group by group before the output is written, and the
+output can then be written in any order.
+
 ## A byte and a 16-bit number
 
 [PiecePlanes](../RCompress/Algorithms/PiecePlanes.lean)
