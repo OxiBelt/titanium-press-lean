@@ -505,4 +505,27 @@ theorem late_cut {D' u : Nat} (up : ps.Pairwise (· < ·)) (lt : ∀ q ∈ ps, q
   rw [decide_eq_decide]
   omega
 
+/-! ## Tables of newest positions -/
+
+/-- **A table of newest positions is a finder of depth one.** LZMA has such tables for two and
+    three bytes next to its trees. The report is the newest position from s on, if the window
+    holds it and the common prefix is long enough. All statements about finders cover it. -/
+theorem newest_found (one : F.depth = 1) : F.found D s p ps = records F.least
+    ((((ps.filter fun q => decide (s ≤ q)).getLast?).filter fun q => decide (p-D ≤ q)).toList.map
+      fun q => ((F.probe p q).1,p-q)) := by
+  rw [Finder.found,Finder.matchesIn,one]
+  generalize ps.filter (fun q => decide (s ≤ q)) = qs
+  congr 2
+  induction qs using last_induction with
+  | nil => rfl
+  | snoc qs q _ =>
+    rw [Finder.grow_snoc,Finder.insert,path,List.getLast?_concat]
+    by_cases below : q < p-D
+    · rw [ite_eq_left below,Option.filter_some,
+        ite_eq_right (by simp only [decide_eq_true_eq];omega)]
+      rfl
+    · rw [ite_eq_right below,Option.filter_some,
+        ite_eq_left (by simp only [decide_eq_true_eq];omega)]
+      cases (F.probe p q).2 <;> rfl
+
 end RCompress.TreeFinder

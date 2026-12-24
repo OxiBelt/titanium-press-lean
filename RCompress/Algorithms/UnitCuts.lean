@@ -11,8 +11,9 @@ number of segments always contains a cut. The number of units therefore grows wi
 input.
 
 Sizes and losses are given numbers. The rule reads the sizes of earlier segments and the
-loss of one cut, so both may depend on earlier decisions. Whether the loss of a cut is
-known exactly is a question about the encoder and outside this module.
+loss of one cut, so both may depend on earlier decisions. It may also read estimates that
+are known before a coder runs, lower ones for the sizes and upper ones for the losses. How
+an encoder finds the loss of a cut is outside this module.
 -/
 namespace RCompress.UnitCuts
 
@@ -92,6 +93,47 @@ theorem loss_share : den*((segs.zip (cuts num den 0 0 segs)).map
     (Nat.zero_le _)
   rw [account_sum.1,account_sum.2,Nat.zero_add,Nat.zero_add] at ok
   exact ok
+
+/-- **Estimates are enough.** The rule may read numbers that are known before a segment is
+    coded. If they are at most the sizes and at least the losses, the losses of its cuts stay
+    within the share of the bytes. `real` has the sizes and the losses. -/
+theorem estimates_share {real : List (Nat × Nat)} (same : real.length = segs.length)
+    (bounds : ∀ x ∈ segs.zip real, x.1.1 ≤ x.2.1 ∧ x.2.2 ≤ x.1.2) :
+    den*((real.zip (cuts num den 0 0 segs)).map fun x => if x.2 then x.1.2 else 0).sum ≤
+      num*(real.map Prod.fst).sum := by
+  have sums : ∀ (segs real : List (Nat × Nat)) (cs : List Bool), real.length = segs.length →
+      (∀ x ∈ segs.zip real, x.1.1 ≤ x.2.1 ∧ x.2.2 ≤ x.1.2) →
+      (segs.map Prod.fst).sum ≤ (real.map Prod.fst).sum ∧
+        ((real.zip cs).map fun x => if x.2 then x.1.2 else 0).sum ≤
+          ((segs.zip cs).map fun x => if x.2 then x.1.2 else 0).sum := by
+    intro segs
+    induction segs with
+    | nil =>
+      intro real cs same _
+      rw [List.eq_nil_of_length_eq_zero same]
+      exact ⟨Nat.le_refl _,Nat.le_refl _⟩
+    | cons s segs ih =>
+      intro real cs same bounds
+      cases real with
+      | nil => contradiction
+      | cons r real =>
+        have own := bounds (s,r) (by rw [List.zip_cons_cons];exact List.mem_cons_self)
+        have rest := fun cs => ih real cs (Nat.succ.inj same) fun x mem =>
+          bounds x (by rw [List.zip_cons_cons];exact List.mem_cons_of_mem _ mem)
+        dsimp only at own
+        refine ⟨?_,?_⟩
+        · have := (rest cs).1
+          simp only [List.map_cons,List.sum_cons]
+          omega
+        · cases cs with
+          | nil => exact Nat.le_refl _
+          | cons c cs =>
+            have := (rest cs).2
+            simp only [List.zip_cons_cons,List.map_cons,List.sum_cons]
+            cases c <;> simp only [Bool.false_eq_true,↓reduceIte] <;> omega
+  obtain ⟨size,lost⟩ := sums segs real (cuts num den 0 0 segs) same bounds
+  exact Nat.le_trans (Nat.mul_le_mul_left _ lost)
+    (Nat.le_trans loss_share (Nat.mul_le_mul_left _ size))
 
 /-- While nothing is cut, the budget grows. After g segments it covers any loss. -/
 theorem cut_soon (start : den*spent ≤ num*size) (least : ∀ s ∈ segs, a ≤ s.1)

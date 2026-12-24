@@ -39,16 +39,16 @@ def classOf (data : ByteArray) (width classes p : Nat) : Nat := Id.run do
   for i in [:width] do h := 31*h+(data.get! (p+i)).toNat
   return h%classes
 
-/-- The finder of LZMA with its cyclic array of sons. An entry holds a position plus one, and
-    zero is empty. The positions come in the given order. The result has pairs of length and
-    distance for every position. -/
-def arrays (data : ByteArray) (width classes window size nice depth : Nat) (order : List Nat) :
-    Array (List (Nat × Nat)) := Id.run do
+/-- The trees of LZMA with their cyclic array of sons. An entry holds a position plus one, and
+    zero is empty. The positions come in the given order. `first` is the length that is known
+    before the descent. The result has pairs of length and distance for every position. -/
+def sons (data : ByteArray) (kind first : Nat → Nat) (classes window size nice depth : Nat)
+    (order : List Nat) : Array (List (Nat × Nat)) := Id.run do
   let mut head := Array.replicate classes 0
   let mut son := Array.replicate (2*size) 0
   let mut out := Array.replicate data.size []
   for p in order do
-    let k := classOf data width classes p
+    let k := kind p
     if k < classes then
       let limit := min nice (data.size-p)
       let mut cur := head[k]!
@@ -57,7 +57,7 @@ def arrays (data : ByteArray) (width classes window size nice depth : Nat) (orde
       let mut smaller := 2*(p%size)
       let mut len0 := 0
       let mut len1 := 0
-      let mut best := width-1
+      let mut best := first p
       let mut found : Array (Nat × Nat) := #[]
       let mut left := depth
       let mut busy := true
@@ -71,34 +71,96 @@ def arrays (data : ByteArray) (width classes window size nice depth : Nat) (orde
           let pair := 2*(q%size)
           let mut len := min len0 len1
           while len < limit && data.get! (q+len) == data.get! (p+len) do len := len+1
-          let mut whole := false
           if best < len then
             best := len
             found := found.push (len,p-q)
-            if len == limit then
-              son := (son.set! smaller son[pair]!).set! greater son[pair+1]!
-              busy := false
-              whole := true
-          if !whole then
-            if data.get! (q+len) < data.get! (p+len) then
-              son := son.set! smaller cur
-              smaller := pair+1
-              cur := son[smaller]!
-              len1 := len
-            else
-              son := son.set! greater cur
-              greater := pair
-              cur := son[greater]!
-              len0 := len
+          if len == limit then
+            son := (son.set! smaller son[pair]!).set! greater son[pair+1]!
+            busy := false
+          else if data.get! (q+len) < data.get! (p+len) then
+            son := son.set! smaller cur
+            smaller := pair+1
+            cur := son[smaller]!
+            len1 := len
+          else
+            son := son.set! greater cur
+            greater := pair
+            cur := son[greater]!
+            len0 := len
       out := out.set! p found.toList
   return out
 
-/-- Reports of the proved finder as an array. -/
+/-- One kind of tree for all positions with at least `width` bytes. -/
+def arrays (data : ByteArray) (width classes window size nice depth : Nat) (order : List Nat) :
+    Array (List (Nat × Nat)) :=
+  sons data (classOf data width classes) (fun _ => width-1) classes window size nice depth order
+
+/-- Reports of a proved finder as an array. -/
+def reports (F : Finder) (kind : Nat → Nat) (size window : Nat) (order : List Nat) :
+    Array (List (Nat × Nat)) :=
+  ((forest F kind window).log (fun _ => .nil) order).foldl (fun out x => out.set! x.1 x.2)
+    (Array.replicate size [])
+
 def proved (data : ByteArray) (width classes window nice depth : Nat) (order : List Nat) :
     Array (List (Nat × Nat)) :=
-  let F := bytes data.data nice depth (width-1)
-  let log := (forest F (classOf data width classes) window).log (fun _ => .nil) order
-  log.foldl (fun out x => out.set! x.1 x.2) (Array.replicate data.size [])
+  reports (bytes data.data nice depth (width-1)) (classOf data width classes) data.size window
+    order
+
+/-! ## Three finders next to each other -/
+
+/-- The table of CRC-32, which mixes the first byte in the hashes of LZMA. -/
+def mixed : Array Nat := (Array.range 256).map fun b =>
+  Nat.fold 8 (fun _ _ r => if r%2 == 1 then r/2 ^^^ 0xEDB88320 else r/2) b
+
+/-- The classes of a position by two, three and four bytes. The last three positions of the
+    input have classes of their own. -/
+def hashOf (data : ByteArray) (mask : Nat) (i : Fin 3) (p : Nat) : Nat :=
+  if p+4 > data.size then 2^32+p
+  else
+    let at_ (j : Nat) := (data.get! (p+j)).toNat
+    let two := mixed[at_ 0]! ^^^ at_ 1
+    let three := two ^^^ at_ 2 <<< 8
+    match i with
+    | 0 => two &&& 1023
+    | 1 => three &&& 65535
+    | 2 => (three ^^^ mixed[at_ 3]! <<< 5) &&& mask
+
+/-- The finders of BT4: tables of newest positions for two and three bytes, trees for four. -/
+def bt4 (data : ByteArray) (nice depth : Nat) (i : Fin 3) : Finder :=
+  bytes data.data nice (if i == 2 then depth else 1) (i.val+1)
+
+/-- One list of matches from the three reports. -/
+def joined (found : Fin 3 → List (Nat × Nat)) : List (Nat × Nat) :=
+  records 1 (found 0++(found 1++found 2))
+
+/-- The same finder as a program of LZMA. The tables come first. The trees go on from the length
+    that the tables have found. -/
+def bt4Arrays (data : ByteArray) (mask window nice depth : Nat) :
+    Array (List (Nat × Nat)) := Id.run do
+  let mut short := Array.replicate 1024 0
+  let mut long := Array.replicate 65536 0
+  let mut found : Array (List (Nat × Nat)) := Array.replicate data.size []
+  let mut best := Array.replicate data.size 3
+  for p in [:data.size-3] do
+    let (two,three) := (hashOf data mask 0 p,hashOf data mask 1 p)
+    let same (entry : Nat) : Bool := entry > 0 && p+1-entry ≤ window &&
+      data.get! p == data.get! (entry-1)
+    let mut list : List (Nat × Nat) := []
+    if same short[two]! then list := [(2,p+1-short[two]!)]
+    if long[three]! != short[two]! && same long[three]! then
+      list := list++[(3,p+1-long[three]!)]
+    if let some (length,distance) := list.getLast? then
+      let mut l := length
+      while l < min nice (data.size-p) && data.get! (p+l) == data.get! (p+l-distance) do
+        l := l+1
+      list := list.dropLast++[(l,distance)]
+      best := best.set! p (max 3 l)
+    found := found.set! p list
+    short := short.set! two (p+1)
+    long := long.set! three (p+1)
+  let trees := sons data (hashOf data mask 2) (best[·]!) (mask+1) window (window+1) nice depth
+    (List.range data.size)
+  return found.zipWith (·++·) trees
 
 structure Found where
   inputs : Nat := 0
@@ -108,6 +170,9 @@ structure Found where
   cuts : Nat := 0
   /-- Positions with a wrong result when threads share one short cyclic array. -/
   spoiled : Nat := 0
+  /-- Matches of the three finders of BT4, and those of them that a table has found. -/
+  joined : Nat := 0
+  short : Nat := 0
 
 /-- Take the positions of every group in turn, in portions of `step`. -/
 def weave (groups : Nat) (group : Nat → Nat) (step : Nat) (ps : List Nat) : List Nat := Id.run do
@@ -167,6 +232,28 @@ def finders : IO Found := do
             verify "late cut" ((List.range' u (data.size-u)).all fun p =>
               fresh[p]! == serial[p]!.filter fun x => decide (x.2 ≤ min less (p-u)))
             tally := {tally with cuts := tally.cuts+1}
+  -- Trees with two tables against the program that carries the best length along.
+  for (size,letters) in [(3,1),(40,1),(200,2),(400,3),(700,6)] do
+    for (mask,window) in [(3,30),(63,90),(65535,5000)] do
+      for (nice,depth) in [(4,1),(6,3),(32,48),(273,8)] do
+        let data := sampleData size letters (size+mask+window+nice)
+        let all := List.range data.size
+        let own (i : Fin 3) := reports (bt4 data nice depth i) (hashOf data mask i) data.size
+          window all
+        let (two,three,four) := (own 0,own 1,own 2)
+        let program := bt4Arrays data mask window nice depth
+        verify "BT4" (all.all fun p =>
+          program[p]! == joined fun i => (match i with | 0 => two | 1 => three | 2 => four)[p]!)
+        -- A unit that starts in the middle gets what is left of the same lists.
+        let u := size/2
+        let late := bt4Arrays (data.extract u size) mask window nice depth
+        verify "a late unit of BT4" (all.all fun p =>
+          p < u || late[p-u]! == program[p]!.filter fun x => decide (x.2 ≤ p-u))
+        let count (xs : Array (List (Nat × Nat))) := (xs.toList.map List.length).sum
+        tally := {tally with
+          joined := tally.joined+count program
+          short := tally.short+count program-count (program.zipWith
+            (fun xs ys => xs.filter fun x => ys.contains x) four)}
   return tally
 
 /-! ## The range coder with machine words -/
@@ -556,16 +643,20 @@ inductive Op where
   | copy (distance length : Nat)
   | repeated (slot : Fin 4) (length : Nat)
   | short
+  /-- A byte of a segment that is stored. -/
+  | raw (byte : UInt8)
   deriving Repr, BEq
 
-def Op.move : Op → Move
-  | .literal _ => .literal
-  | .copy d _ => .copy d
-  | .repeated i _ => .repeated i
-  | .short => .short
+/-- Stored bytes leave the state and the distances alone. -/
+def Op.move : Op → Option Move
+  | .literal _ => some .literal
+  | .copy d _ => some (.copy d)
+  | .repeated i _ => some (.repeated i)
+  | .short => some .short
+  | .raw _ => none
 
 def Op.size : Op → Nat
-  | .literal _ | .short => 1
+  | .literal _ | .short | .raw _ => 1
   | .copy _ l | .repeated _ l => l
 
 /-- Contexts by name. -/
@@ -580,6 +671,8 @@ inductive Context where
   | slot (group node : Nat)
   | special (slot node : Nat)
   | align (node : Nat)
+  /-- Bits that are stored and not coded. -/
+  | stored
   deriving Repr, DecidableEq
 
 abbrev Event := Option Context × Bool
@@ -594,7 +687,9 @@ structure Spot where
 def Spot.first : Spot := ⟨0,⟨1,1,1,1⟩,0⟩
 
 def Spot.move (q : Spot) (t : Op) : Spot :=
-  ⟨next q.state t.move.kind,q.recent.push id t.move,q.position+t.size⟩
+  match t.move with
+  | none => {q with position := q.position+t.size}
+  | some m => ⟨next q.state m.kind,q.recent.push id m,q.position+t.size⟩
 
 def treeEvents (name : Nat → Context) (bits value : Nat) : List Event :=
   (List.range bits).map fun i =>
@@ -661,6 +756,7 @@ def opEvents (data : ByteArray) (q : Spot) (t : Op) : List Event :=
       | 2 => [again 0 true,again 1 true,again 2 false]
       | 3 => [again 0 true,again 1 true,again 2 true])++lengthEvents true pos l
   | .short => [copies true,(some (.repeats s),true),again 0 false,(some (.long s pos),false)]
+  | .raw x => treeEvents (fun _ => .stored) 8 x.toNat
 
 /-! ## Streams from another encoder -/
 
@@ -761,10 +857,14 @@ def states : IO (List Nat) := do
 /-! ## The whole encoder -/
 
 /-- A parser that uses all kinds of tokens. Repeats use distances of their own segment. -/
-def parseSegment (data : ByteArray) (first : Nat) (found : List (List (Nat × Nat))) :
+def parseSegment (data : ByteArray) (first : Nat) (found : Fin 3 → List (List (Nat × Nat))) :
     List Op := Id.run do
-  let found := found.toArray
+  let (two,three,four) := (found 0,found 1,found 2)
+  let found := ((two.zip (three.zip four)).map fun (a,b,c) => records 1 (a++(b++c))).toArray
   let last := first+found.size
+  -- A long segment with few matches is stored. This is known before any probability is.
+  if found.size > 50 && 10*(found.countP (!·.isEmpty)) < found.size then
+    return (List.range' first found.size).map fun p => .raw (data.get! p)
   let mut p := first
   let mut known : Array Nat := #[]
   let mut out : Array Op := #[]
@@ -795,19 +895,46 @@ def parseSegment (data : ByteArray) (first : Nat) (found : List (List (Nat × Na
     p := p+token.size
   return out.toList
 
-/-- The encoder on real bytes. A segment gives one item, the body of its chunk. -/
-def encoder (data : ByteArray) (window nice depth : Nat) :
-    Encoder Nat Op Spot (Option Context) Bytes where
-  finder := bytes data.data nice depth 1
-  kind := classOf data 2 61
-  window := window
-  parse := parseSegment data
-  move := Spot.move
-  events := opEvents data
-  coder es := [chunk es]
+/-- An event that begins a token. -/
+def begins (e : Event) : Bool := e.1 matches some (.copies _ _)
 
-/-- A chunk of an LZMA2 stream with its header. Only the first one of a unit resets. -/
-def framed (first : Bool) (size : Nat) (body : Bytes) : Bytes :=
+/-- Divide a segment into chunks. A chunk ends in front of the first token behind `limit`
+    bytes, so the places depend on the probabilities. -/
+def divide (limit : Nat) (es : List (Event × Carried.Prob)) :
+    List (List (Event × Carried.Prob)) := Id.run do
+  let mut out : Array (List (Event × Carried.Prob)) := #[]
+  let mut own : Array (Event × Carried.Prob) := #[]
+  for e in es do
+    if begins e.1 && own.size > 0 && (chunk own.toList).length ≥ limit then
+      out := out.push own.toList
+      own := #[]
+    own := own.push e
+  return (if own.isEmpty then out else out.push own.toList).toList
+
+/-- The bits of a stored segment as bytes. Other segments go through the range coder. -/
+def pack (es : List (Event × Carried.Prob)) : Bytes :=
+  if es.any (·.1.1 == some .stored) then
+    (List.range (es.length/8)).map fun i =>
+      UInt8.ofNat (((es.drop (8*i)).take 8).foldl (fun n e => 2*n+e.1.2.toNat) 0)
+  else chunk es
+
+/-- The encoder on real bytes with the finders of BT4. A segment gives the bodies of its
+    chunks. The contexts read the bytes of a unit that starts at u. -/
+def encoder (data : ByteArray) (u window nice depth limit : Nat) :
+    Encoder (Fin 3) Nat Op Spot (Option Context) Bytes :=
+  let own := data.extract u data.size
+  { finder := bt4 data nice depth
+    kind := hashOf data 255
+    window := window
+    parse := parseSegment data
+    move := Spot.move
+    events := opEvents own
+    coder := fun es => (divide limit es).map pack }
+
+/-- A chunk of an LZMA2 stream with its header. Only the first one of a unit resets, and it is
+    not stored. -/
+def framed (first stored : Bool) (size : Nat) (body : Bytes) : Bytes :=
+  if stored then [2,(size-1)/256,size-1].map UInt8.ofNat++body else
   let n := body.length-1
   [(if first then 224 else 128)+(size-1)/65536,(size-1)/256,size-1,n/256,n].map UInt8.ofNat++
     (if first then [93] else [])++body
@@ -815,35 +942,39 @@ def framed (first : Bool) (size : Nat) (body : Bytes) : Bytes :=
 structure Whole where
   bytes : Nat := 0
   segments : Nat := 0
+  chunks : Nat := 0
+  stored : Nat := 0
   units : Nat := 0
   packed : Nat := 0
   tokens : List Nat := [0,0,0,0]
   stream : Bytes := []
 
-/-- Every part of the input is one unit. It is cut into segments, searched in lanes, scanned
-    with trees of several shapes and compared with the serial encoder. -/
+/-- The input is divided into units, and every unit into segments. The lanes do not know the
+    units. The scans have trees of several shapes. The result is compared with a serial encoder
+    whose finders start with the unit. -/
 def pipeline : IO Whole := do
   let mut tally : Whole := {}
-  let data := sampleData 700 3 21++noise 40 5++sampleData 900 12 8++
-    ⟨Array.replicate 500 65⟩++sampleData 300 2 13
-  let mut at_ := 0
-  for (size,length,window,nice,depth) in [(500,120,60,40,8),(640,97,1000,8,2),
-      (900,300,33,273,48),(1,5,9,5,5),(399,64,200,20,1)] do
-    let part := data.extract at_ (at_+size)
-    at_ := at_+size
+  let data := sampleData 700 3 21++noise 240 5++sampleData 900 12 8++
+    ⟨Array.replicate 500 65⟩++sampleData 100 2 13
+  let mut u := 0
+  for (size,length,window,nice,depth,limit) in [(500,120,60,40,8,1000),(640,97,1000,8,2,17),
+      (900,300,33,273,48,40),(1,5,9,5,5,1),(399,64,200,20,1,9)] do
+    let first := u
     let segs := (List.range ((size+length-1)/length)).map fun i =>
-      (i*length,min length (size-i*length))
-    let e := encoder part window nice depth
-    -- A lane serves two segments.
-    let lane (s : Nat) : Lane :=
-      let a := s/(2*length)*(2*length)
+      (first+i*length,min length (size-i*length))
+    let whole := encoder data u window nice depth limit
+    let e := whole.unit u
+    -- A lane serves two segments. It starts one window early, even if the unit starts later.
+    let lane (s : Nat) : Lane (Fin 3) :=
+      let a := first+(s-first)/(2*length)*(2*length)
       let start := a-window
-      let count := min (a+2*length) size-start
-      ⟨start,count,weave 3 (e.kind · % 3) 7 (List.range' start count)⟩
+      let count := min (a+2*length) data.size-start
+      ⟨start,count,fun i => weave 3 (e.kind i · % 3) 7 (List.range' start count)⟩
     let tokens := e.tokens lane segs
     let some one := tokens.head? | throw <| IO.userError "segments"
     let effects := tokens.tail.map e.effect
-    let serial := e.serial (e.search (List.range size)) Spot.first (fun _ => Carried.fresh) segs
+    let serial := whole.serial (whole.search fun _ => List.range' u size) Spot.first
+      (fun _ => Carried.fresh) segs
     let states := [TreeScan.balance (e.effect one) effects,leftTree (e.effect one) effects,
       rightTree (e.effect one) effects]
     for tree in states do
@@ -856,7 +987,7 @@ def pipeline : IO Whole := do
     -- What the tokens carry follows from twelve states and symbolic distances.
     let mut q := Spot.first
     for ts in tokens do
-      let moves := ts.map Op.move
+      let moves := ts.filterMap Op.move
       let after := e.effect ts q
       let symbolic := moves.foldl (fun r m => r.push Origin.new m) unknown
       verify "symbolic distances" (symbolic.map (Origin.value q.recent) == after.recent &&
@@ -870,25 +1001,39 @@ def pipeline : IO Whole := do
         let behind (q : Spot) := (e.expand q ts).drop (e.expand q (ts.take 4)).length
         verify "events behind four tokens" (behind q' == behind q)
       q := after
-    let framedAll := (serial.zip segs).zipIdx.flatMap fun ((body,s),i) => framed (i == 0) s.2 body
+    -- A segment may give several chunks. They are the segments of an encoder that divides less.
+    let events := e.scanned lane Spot.first (leftTree (e.effect one) effects) segs
+    let pieces := Carried.pieces (divide limit) (fun _ => Carried.fresh) events
+    verify "chunks are segments" (pieces.flatten == events.flatten && pieces.length == serial.length
+      && serial == Carried.serial (fun es => [pack es]) (fun _ => Carried.fresh) pieces)
+    let mut framedAll : Bytes := []
+    let mut rest := tokens.flatten.map Op.size
+    for (piece,body) in pieces.zip serial do
+      let stored := piece.any (·.1 == some .stored)
+      let count := if stored then body.length else piece.countP begins
+      framedAll := framedAll++framed framedAll.isEmpty stored (rest.take count).sum body
+      rest := rest.drop count
+      if stored then tally := {tally with stored := tally.stored+1}
     let count (f : Op → Bool) : Nat := tokens.flatten.countP f
     let kinds := [count (· matches .literal _),count (· matches .copy _ _),
       count (· matches .repeated _ _),count (· matches .short)]
     tally := {tally with
       bytes := tally.bytes+size
       segments := tally.segments+segs.length
+      chunks := tally.chunks+serial.length
       units := tally.units+1
       packed := tally.packed+framedAll.length
       tokens := List.zipWith (·+·) tally.tokens kinds
       stream := tally.stream++framedAll}
+    u := u+size
   let stream := tally.stream++[0]
   let some (out,rest,units) := unitDecoder (lzma 65536) stream | throw <| IO.userError "decoder"
   verify "the decoder reads the parallel encoder" (rest == [] && units == tally.units &&
-    out == (data.extract 0 at_).toList)
+    out == data.toList)
   verify "the serial decoder agrees"
     ((lzma 65536).stream (stream.length+1) Units.start stream == some (out,[]))
   -- liblzma 5.4.5 reads the stream with this CRC-32 and returns the input.
-  verify "the stream that liblzma has read" (CRC.digest stream == 0x594EB3CC)
+  verify "the stream that liblzma has read" (CRC.digest stream == 0xD3ECB321)
   return {tally with stream}
 
 /-! ## Cuts within a budget -/
@@ -927,6 +1072,10 @@ def budgets : IO (Nat × Nat × Nat) := do
           (bytes,lost))
         let us := chunks num den segs
         let sizes := us.map UnitCuts.bytes
+        -- Decisions from numbers that are known early. The bytes are more, the losses are less.
+        let real := segs.mapIdx fun i (a,l) => (a+i%7,l-min l (i%3))
+        verify "estimates" (den*((real.zip cs).map fun (s,c) => if c then s.2 else 0).sum ≤
+          num*(real.map (·.1)).sum)
         verify "units" (us.flatten == cs.zip segs && sizes.sum == bytes &&
           us.length == (cs.tail.countP id)+1 && count/(g+1) ≤ cs.countP id)
         verify "short units" (us.all (·.length ≤ g+1) && sizes.all (· ≤ (g+1)*wide) &&
@@ -946,7 +1095,7 @@ example : ∃ K N, ∀ (G : Nat) (c : Costs) (size : Nat → Nat),
     (Rates.mk 90 10 8 2 (2^23) 1000000).Fit (blocks K G) c size size → N ≤ total size K →
     (∀ k < K, size k ≤ total size K/K+1) → ∃ s, (encodePlan (blocks K G) c).Valid 64 s ∧
       57 ≤ speedup (100*total size K) ((encodePlan (blocks K G) c).makespan s) := by
-  obtain ⟨K,N,fast⟩ := encode_scales (p := 64) (a := 100) (Rates.mk 90 10 8 2 (2^23) 1000000)
+  obtain ⟨K,N,_,fast⟩ := encode_scales (p := 64) (a := 100) (Rates.mk 90 10 8 2 (2^23) 1000000)
     (by decide) (by decide) (ε := 1/64) (by grind)
   refine ⟨K,N,fun G c size fit long even => ?_⟩
   obtain ⟨⟨s,ok,greedy⟩,rate,_⟩ := fast G c size fit long even
@@ -1022,18 +1171,18 @@ def parallelLZMA : IO Unit := do
   let plans ← schedules
   verify "both outcomes occur" (f.matched > 0 && f.spoiled > 0 && c.known > 0 && c.open_ > 0 &&
     longest > 20 && accepted > 0 && rejected > 0 && outputs > 1 && w.tokens.all (· > 0) &&
-    parts < segments && longestUnit > 1)
+    w.stored > 0 && f.short > 0 && parts < segments && longestUnit > 1)
   IO.println s!"LZMA finder passed {f.inputs} inputs with {f.matched} matches, {f.lanes} lanes, \
     {f.schedules} schedules and {f.cuts} late cuts; a short array that threads share spoils \
-    {f.spoiled} positions"
+    {f.spoiled} positions; BT4 gives {f.joined} matches, {f.short} of them from its tables"
   IO.println s!"LZMA model passed {c.segments} segments with {c.events} events and {c.bytes} \
     bytes, {c.known} known and {c.open_} open effects; the ends meet after {least} to {most} \
     random bits; range coder passed {cases} cases with a carry over {longest} bytes"
   IO.println s!"LZMA2 units passed {units} units of liblzma and {accepted+rejected} damaged \
     streams with {accepted} accepted; one chunk has {outputs} outputs behind {tested} windows; \
     open token lists {open_}"
-  IO.println s!"LZMA encoder passed {w.bytes} bytes in {w.segments} segments and {w.units} \
-    units, {w.tokens} tokens by kind, {w.packed} packed bytes"
+  IO.println s!"LZMA encoder passed {w.bytes} bytes in {w.segments} segments, {w.chunks} chunks \
+    with {w.stored} stored and {w.units} units, {w.tokens} tokens by kind, {w.packed} packed bytes"
   IO.println s!"unit cuts passed, {segments} segments give {parts} units of at most \
     {longestUnit} segments; {plans} LZMA schedules passed"
 

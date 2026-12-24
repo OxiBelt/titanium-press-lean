@@ -550,7 +550,7 @@ def blocks (K G : Nat) : Shape := ⟨K,G,K,id,fun _ lt => lt⟩
     window in front of a lane, the steps of the chains and the division of the classes do
     not matter. -/
 theorem encode_scales {a : Nat} (r : Rates) (pos : 0 < p) (cost : 0 < r.sum) {ε : Rat}
-    (gap : 0 < ε) : ∃ K N, ∀ (G : Nat) (c : Costs) (size : Nat → Nat),
+    (gap : 0 < ε) : ∃ K N, 0 < K ∧ ∀ (G : Nat) (c : Costs) (size : Nat → Nat),
       r.Fit (blocks K G) c size size → N ≤ total size K →
       (∀ k < K, size k ≤ total size K/K+1) →
       (∃ s, (encodePlan (blocks K G) c).Valid p s ∧ (encodePlan (blocks K G) c).Greedy p s) ∧
@@ -562,6 +562,7 @@ theorem encode_scales {a : Nat} (r : Rates) (pos : 0 < p) (cost : 0 < r.sum) {ε
           ((p*a : Nat) : Rat)/(r.sum : Rat) := by
   have count : 0 < ε.den := ε.den_pos
   refine ⟨2*ε.den*p,2*ε.den*(p*(r.sum+2*ε.den*p*(r.search*r.window+r.step))),
+    Nat.mul_pos (by omega) pos,
     fun G c size fit long even => ⟨encode_greedy pos _ c,fun s greedy => ?_,fun s ok => ?_⟩⟩
   · have bytes : 0 < total size (2*ε.den*p) := by
       refine Nat.lt_of_lt_of_le ?_ long
@@ -597,6 +598,27 @@ theorem encode_scales {a : Nat} (r : Rates) (pos : 0 < p) (cost : 0 < r.sum) {ε
     change r.sum*(a*total size (2*ε.den*p)) ≤ _
     change a*(r.sum*total size (2*ε.den*p)) ≤ _ at this
     grind
+
+/-- The scaling theorem applies to some costs for every choice of rates. All blocks have q
+    bytes, the search has one group of classes and its work is the largest that fits. -/
+theorem encode_attained {a : Nat} (r : Rates) (pos : 0 < p) (cost : 0 < r.sum) {ε : Rat}
+    (gap : 0 < ε) : ∃ (K q : Nat) (c : Costs) (s : Job → Nat),
+      r.Fit (blocks K 1) c (fun _ => q) (fun _ => q) ∧ (encodePlan (blocks K 1) c).Valid p s ∧
+      (1-ε)*((p*a : Nat) : Rat)/(r.sum : Rat) ≤
+        speedup (a*(K*q)) ((encodePlan (blocks K 1) c).makespan s) := by
+  obtain ⟨K,N,some_,fast⟩ := encode_scales (a := a) r pos cost gap
+  let c : Costs := ⟨fun _ _ => r.search*(N+r.window),fun _ => r.parse*N,fun _ => r.step,
+    fun _ => r.code*N,fun _ => 0,fun _ => r.place*N⟩
+  have fit : r.Fit (blocks K 1) c (fun _ => N) (fun _ => N) := by
+    refine ⟨fun l _ => ?_,fun l _ => ?_,fun k _ => rfl,fun k _ => rfl,fun k _ => rfl,
+      fun k _ => Nat.le_refl _⟩
+    · simpa [c,blocks,total] using Nat.mul_le_mul_left r.search (Nat.le_add_right N r.window)
+    · simp [c,blocks,total]
+  have all : total (fun _ => N) K = K*N := total_const ..
+  obtain ⟨⟨s,ok,greedy⟩,rate,_⟩ := fast 1 c (fun _ => N) fit
+    (by rw [all];exact Nat.le_mul_of_pos_left N some_)
+    (fun k _ => by rw [all,Nat.mul_div_cancel_left N some_];omega)
+  exact ⟨K,N,c,s,fit,ok,by rw [← all];exact rate s greedy⟩
 
 /-! ## The decoder -/
 

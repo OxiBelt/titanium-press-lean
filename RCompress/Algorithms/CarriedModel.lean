@@ -336,6 +336,60 @@ theorem encode_scan (coder : List ((C×Bool)×Prob) → List B) (t : Bracket (Su
     separate coder (t.scan Summary.mul Summary.act st) segs = serial coder st segs := by
   rw [scan_starts t segs leaves,separate_serial]
 
+/-! ## Segments that are divided further -/
+
+@[simp] theorem trail_events (st : C → Prob) (seg : List (C×Bool)) :
+    (trail st seg).map Prod.fst = seg := log_items
+
+theorem trail_append (st : C → Prob) (seg more : List (C×Bool)) :
+    trail st (seg++more) = trail st seg++trail (after st seg) more := by
+  induction seg generalizing st with
+  | nil => rfl
+  | cons e seg ih => exact congrArg (_::·) (ih _)
+
+/-- The events of the pieces into which `cut` divides every segment. -/
+def pieces (cut : List ((C×Bool)×Prob) → List (List ((C×Bool)×Prob))) (st : C → Prob) :
+    List (List (C×Bool)) → List (List (C×Bool))
+  | [] => []
+  | seg::segs => (cut (trail st seg)).map (·.map Prod.fst)++pieces cut (after st seg) segs
+
+/-- **Pieces of segments are segments.** A coder may divide a segment by the probabilities of its
+    events, for example where a chunk becomes too long. The bytes are those of the encoder
+    whose segments are the pieces. -/
+theorem serial_pieces (coder : List ((C×Bool)×Prob) → List B)
+    {cut : List ((C×Bool)×Prob) → List (List ((C×Bool)×Prob))}
+    (whole : ∀ es, (cut es).flatten = es) (st : C → Prob) (segs : List (List (C×Bool))) :
+    serial (fun es => ((cut es).map coder).flatten) st segs =
+      serial coder st (pieces cut st segs) ∧ (pieces cut st segs).flatten = segs.flatten := by
+  have one (xs : List (List ((C×Bool)×Prob))) (more : List (List (C×Bool))) :
+      ∀ (st : C → Prob) (seg : List (C×Bool)), xs.flatten = trail st seg →
+        serial coder st (xs.map (·.map Prod.fst)++more) =
+          (xs.map coder).flatten++serial coder (after st seg) more := by
+    induction xs with
+    | nil =>
+      intro st seg eq
+      have none : seg = [] := by rw [← trail_events st seg,← eq];rfl
+      subst none
+      rfl
+    | cons x xs ih =>
+      intro st seg eq
+      have split : seg = x.map Prod.fst++xs.flatten.map Prod.fst := by
+        rw [← trail_events st seg,← eq,List.flatten_cons,List.map_append]
+      rw [split,trail_append,List.flatten_cons] at eq
+      have parts := List.append_inj eq
+        (by rw [← List.length_map (f := Prod.fst) (as := trail _ _),trail_events,List.length_map])
+      rw [List.map_cons,List.cons_append,serial,ih _ _ parts.2,← parts.1,List.map_cons,
+        List.flatten_cons,List.append_assoc,split]
+      congr 3
+      exact (List.foldl_append ..).symm
+  induction segs generalizing st with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons seg segs ih =>
+    obtain ⟨bytes,events⟩ := ih (after st seg)
+    refine ⟨?_,?_⟩
+    · rw [pieces,one _ _ _ _ (whole _),serial,bytes]
+    · rw [pieces,List.flatten_append,events,List.flatten_cons,← List.map_flatten,whole,trail_events]
+
 omit [DecidableEq C] in
 /-- A state reset is an effect that is known everywhere. The scan needs nothing in front
     of it. -/
