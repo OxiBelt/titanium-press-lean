@@ -2778,4 +2778,4 @@ and [journal](Journal.md) cover reproduction and investigation history.
 
 ## One Brotli stream written and read by several workers
 
-- [One Brotli stream written and read by several workers](ParallelBrotli.md) proves that segments with a canonical finder join to the serial stream, that meta-blocks without literal contexts are read before the output in front of them, and that the waiting copies cost a ceiling only in one serial pass.
+- [One Brotli stream written and read by several workers](ParallelBrotli.md) proves that segments with a canonical finder join to the serial stream, that meta-blocks without literal contexts are read before the output in front of them, that an encoder can write all segments behind the first one in this way, and that the waiting copies cost a ceiling only in one serial pass.

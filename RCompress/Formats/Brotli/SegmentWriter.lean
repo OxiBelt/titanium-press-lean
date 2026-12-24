@@ -8,10 +8,14 @@ import RCompress.Algorithms.RecentPolicy
 An encoder that several jobs run and whose stream several workers read.
 
 A segment becomes one compressed meta-block. It has one literal tree, and its codes are
-trained for it alone. An empty last meta-block ends the stream. The parse of a segment is
-any function of the last window of input and of the segment. The hash-chain parse of the
-reference encoder is an instance, and so is every valid parse on a finder with the newest
-positions.
+trained for it alone. The parse of a segment is any function of the last window of input
+and of the segment. The greedy hash-chain parse of this library is an instance, and so is
+every valid parse on a finder with the newest positions. An empty last meta-block ends the
+stream.
+
+A rule may write a segment raw instead. It sees the bytes and their compressed form, so it
+can compare the sizes. Raw bytes start at a byte boundary of the stream. The piece of a job
+is therefore a function of the position where it begins.
 
 The distance codes are right for every ring in front of the segment. This is the only
 condition on them. `explicit` names every distance by its number. `own` uses a short code
@@ -20,7 +24,7 @@ where the distance has been recorded in the segment itself.
 The segments may follow a lead, which is any chain of meta-blocks. So the first segment
 can use literal contexts and the four distances that every stream starts with.
 
-`segment_ahead` proves that a worker without the output in front reads such a meta-block,
+`piece_ahead` proves that a worker without the output in front reads such a meta-block,
 from an unknown ring and at any bit position, and finds the tokens of the parse.
 `stream_jobs` proves that the number of jobs leaves no trace in the stream, `stream_ahead`
 that every meta-block behind the lead is read ahead, and `stream_decode` that the formal
@@ -34,12 +38,13 @@ variable {e : Environment} {w n d k bit pos : Nat} {lim : Limits} {prior xs : By
 
 /-! ## One meta-block -/
 
-/-- The header of a compressed meta-block with n bytes that is not the last one. -/
-def openHeader (n : Nat) : Bits :=
-  false :: (low 2 (Uniform.extra n) ++ (low (16+4*Uniform.extra n) (n-1) ++ [false]))
+/-- The header of a meta-block with n bytes that is not the last one. Its bytes are raw or
+    compressed. -/
+def openHeader (raw : Bool) (n : Nat) : Bits :=
+  false :: (low 2 (Uniform.extra n) ++ (low (16+4*Uniform.extra n) (n-1) ++ [raw]))
 
-theorem open_ok (lo : 0 < n) (hi : n ≤ 16777216) :
-    header.accepts ⟨false,.coded n⟩ (openHeader n) := by
+theorem open_ok (raw : Bool) (lo : 0 < n) (hi : n ≤ 16777216) :
+    header.accepts ⟨false,if raw then .raw n else .coded n⟩ (openHeader raw n) := by
   apply accept_of_run
   have size : Uniform.extra n < 3 := by unfold Uniform.extra; grind
   have fit : n-1 < 2^(16+4*Uniform.extra n) := by
@@ -48,7 +53,7 @@ theorem open_ok (lo : 0 < n) (hi : n ≤ 16777216) :
   have valid : ¬(Uniform.extra n ≠ 0 ∧ n-1 < 2^(12+4*Uniform.extra n)) := by
     unfold Uniform.extra; split <;> try omega
     split <;> omega
-  simp [header,details,openHeader,readLow_emit (by omega : Uniform.extra n < 2^2),
+  cases raw <;> simp [header,details,openHeader,readLow_emit (by omega : Uniform.extra n < 2^2),
     Nat.ne_of_lt size,readLow_emit fit,valid,Nat.sub_add_cancel lo]
 
 /-- A code that names the same distance behind every ring refers to a known entry. -/
@@ -241,7 +246,7 @@ variable {S : Spelling w mode}
 /-- The meta-block of one segment with n bytes. -/
 def segment (S : Spelling w mode) (method : Method) (n : Nat) (ps : List Phrase) : Bits :=
   match train method mode (S.packets ps) with
-  | some x => openHeader n ++
+  | some x => openHeader false n ++
       (preludeBits mode x.books ++ data mode.params x.books (S.packets ps))
   | none => []
 
@@ -262,7 +267,9 @@ theorem segment_ahead (room : lim.window ≤ e.window) (ordinary : e.large = fal
   have one := Grammar.run_append _ books (data mode.params x.books (S.packets ps) ++ rest)
   have flat : (ts.coding mode.params).Flat := coding_flat one rfl
   refine ⟨q',?_⟩
-  have head := Grammar.run_append _ (open_ok size.1 size.2)
+  have opened : header.accepts ⟨false,.coded xs.length⟩ (openHeader false xs.length) :=
+    open_ok false size.1 size.2
+  have head := Grammar.run_append _ opened
     (preludeBits mode x.books ++ (data mode.params x.books (S.packets ps) ++ rest))
   unfold segment
   simp only [hit,List.append_assoc]
@@ -276,6 +283,34 @@ theorem segment_ahead (room : lim.window ≤ e.window) (ordinary : e.large = fal
   rw [ite_eq_left flat,body]
   rfl
 
+/-- An uncompressed meta-block whose first bit is at the position `bit` of the stream. Its
+    bytes start at a byte boundary. -/
+def rawSegment (xs : Bytes) (bit : Nat) : Bits :=
+  let head := openHeader true xs.length
+  head ++ (List.replicate (padding (bit+head.length)) false ++ unpack xs)
+
+/-- A raw segment is read ahead as well. It leaves the ring as it is. -/
+theorem raw_ahead (size : Write.fits xs) (q : Partial) (bit pos : Nat) (rest : Bits) :
+    block e bit q pos (rawSegment xs bit ++ rest) = .done (false,xs.map .lit,q,rest) := by
+  let place := bit+(openHeader true xs.length).length
+  let body := List.replicate (padding place) false ++ unpack xs
+  have opened : header.accepts ⟨false,.raw xs.length⟩ (openHeader true xs.length) :=
+    open_ok true size.1 size.2
+  have head := Grammar.run_append _ opened (body++rest)
+  have spec : (alignedLiteral place xs.length).accepts xs body := ⟨rfl,rfl⟩
+  have read := Grammar.run_append _ spec rest
+  have whole : rawSegment xs bit ++ rest = openHeader true xs.length ++ (body++rest) := by
+    rw [rawSegment,List.append_assoc]
+  unfold ReadAhead.block
+  rw [whole,head]
+  dsimp only
+  rw [List.length_append,Nat.add_sub_cancel]
+  unfold payload
+  dsimp only
+  rw [show (alignedLiteral (bit+(openHeader true xs.length).length) xs.length).run (body++rest) =
+    some (xs,rest) from read]
+  rfl
+
 /-! ## The segments of an input -/
 
 /-- A parse of segments that depends on the last window of the input in front. -/
@@ -285,7 +320,7 @@ structure Parse (w : Nat) where
   valid : ∀ h s, Expands (limits w least) h (tokens h s) s
   near : ∀ h s, tokens (retain (normal w).size h) s = tokens h s
 
-/-- The hash-chain parse of the reference encoder. -/
+/-- The greedy hash-chain parse of this library. -/
 def reference (w least slots depth : Nat) : Parse w where
   least := least
   tokens := Graph.encode (limits w least) slots depth
@@ -305,20 +340,61 @@ def onFinder (w least K : Nat) (hash : Bytes → Nat)
   valid := valid
   near := Newest.parse_window parse K (normal w).size hash
 
+/-- What an encoder has to choose. The rule `store` sees the bytes of a segment and its
+    compressed form, and says whether the segment is written raw. -/
+structure Choices (w : Nat) (mode : Config) where
+  parse : Parse w
+  spelling : Spelling w mode
+  method : Method := .payload
+  store : Bytes → Bits → Bool := fun _ _ => false
+
 variable {gs gs' : List (List Bytes)} {ctx : ContextTables} {src : Sources}
+  {C : Choices w mode}
 
-/-- What a job writes for the segment s behind the bytes h. -/
-def piece (P : Parse w) (S : Spelling w mode) (method : Method) (h s : Bytes) : Bits :=
-  segment S method s.length (phrases (P.tokens h s))
+/-- The compressed form of the segment s behind the bytes h. -/
+def packed (C : Choices w mode) (h s : Bytes) : Bits :=
+  segment C.spelling C.method s.length (phrases (C.parse.tokens h s))
 
-theorem piece_local (P : Parse w) (S : Spelling w mode) (method : Method) :
-    Segments.Local (normal w).size (piece P S method) :=
-  fun h s => by rw [piece,piece,P.near]
+/-- What a job writes for the segment s behind the bytes h. The fill bits of raw segments
+    depend on the position where the piece begins. -/
+def piece (C : Choices w mode) (h s : Bytes) (bit : Nat) : Bits :=
+  if C.store s (packed C h s) then rawSegment s bit else packed C h s
+
+/-- The tokens of a segment. Raw bytes are literals. -/
+def tokens (C : Choices w mode) (h s : Bytes) : List Token :=
+  if C.store s (packed C h s) then s.map .lit else C.parse.tokens h s
+
+/-- The last window in front of a segment decides its piece. -/
+theorem piece_near (C : Choices w mode) (h s : Bytes) :
+    piece C (retain (normal w).size h) s = piece C h s := by
+  funext bit
+  rw [piece,piece,packed,packed,C.parse.near]
+
+theorem tokens_valid (C : Choices w mode) (h s : Bytes) :
+    Expands (limits w C.parse.least) h (tokens C h s) s := by
+  unfold tokens
+  split
+  · exact LZ.literals ..
+  · exact C.parse.valid h s
+
+/-- **Every piece is read ahead**, from an unknown ring and from any other one. -/
+theorem piece_ahead (C : Choices w mode) (h : Bytes) {s : Bytes} (fits : Write.fits s)
+    (q : Partial) (bit : Nat) (rest : Bits) :
+    ∃ q', block (environment ctx src (normal w)) bit q h.length (piece C h s bit ++ rest) =
+      .done (false,tokens C h s,q',rest) := by
+  unfold piece tokens
+  split
+  · exact ⟨q,raw_ahead fits q bit h.length rest⟩
+  · have path := converted (C.parse.valid h s)
+    have ahead := segment_ahead (e := environment ctx src (normal w)) (S := C.spelling)
+      (Nat.le_refl _) rfl C.method path (eligible path fits.2) fits q bit rest
+    rwa [show (phrases (C.parse.tokens h s)).flatMap Phrase.tokens = C.parse.tokens h s by
+      simpa [phrases] using restored [] (C.parse.tokens h s)] at ahead
 
 /-- The tokens of all segments and of the empty meta-block behind them. -/
-def tokensOf (P : Parse w) : Bytes → List Bytes → List (List Token)
+def tokensOf (C : Choices w mode) : Bytes → List Bytes → List (List Token)
   | _, [] => [[]]
-  | h, s::ss => P.tokens h s :: tokensOf P (h++s) ss
+  | h, s::ss => tokens C h s :: tokensOf C (h++s) ss
 
 /-- Wider limits accept the same tokens. -/
 theorem expands_wide {p r : Limits} (window : p.window ≤ r.window)
@@ -334,85 +410,85 @@ theorem expands_wide {p r : Limits} (window : p.window ≤ r.window)
       obtain ⟨⟨near,some_,low,high⟩,copy⟩ := step
       exact ⟨⟨Nat.le_trans near window,some_,Nat.le_trans least low,Nat.le_trans high most⟩,copy⟩
 
-theorem tokensOf_spells (P : Parse w) (h : Bytes) (ss : List Bytes) :
-    Spells (environment ctx src (normal w)).limits h (tokensOf P h ss) (ss++[[]]) := by
+theorem tokensOf_spells (C : Choices w mode) (h : Bytes) (ss : List Bytes) :
+    Spells (environment ctx src (normal w)).limits h (tokensOf C h ss) (ss++[[]]) := by
   induction ss generalizing h with
   | nil => exact ⟨.nil _,trivial⟩
   | cons s ss ih =>
-    refine ⟨expands_wide (p := limits w P.least) ?_ (Nat.le_max_left ..) ?_ (P.valid h s),ih _⟩
+    refine ⟨expands_wide (p := limits w C.parse.least) ?_ (Nat.le_max_left ..) ?_
+      (tokens_valid C h s),ih _⟩
     · exact Nat.le_refl _
     · exact (by decide : 16777216 ≤ 16779333)
 
 /-- Every segment of the serial stream is read ahead. -/
-theorem parts_pieces (P : Parse w) (S : Spelling w mode) (method : Method)
-    (h : Bytes) (ss : List Bytes) (size : ∀ s ∈ ss, Write.fits s) (bit : Nat) (r : Recent)
-    (fill : Bits) :
+theorem parts_pieces (C : Choices w mode) (h : Bytes) (ss : List Bytes)
+    (size : ∀ s ∈ ss, Write.fits s) (bit : Nat) (r : Recent) (fill : Bits) :
     Parts (environment ctx src (normal w)) (· = {}) bit r h.length
-      (Segments.serial id (piece P S method) h ss ++ (stop ++ fill)) (tokensOf P h ss) fill := by
+      (Segments.serialAt id (piece C) h bit ss ++ (stop ++ fill)) (tokensOf C h ss) fill := by
   induction ss generalizing h bit r with
   | nil =>
     refine .last (q := {}) (q' := {}) (r := r) rfl Partial.front_unknown ?_
     unfold ReadAhead.block
-    rw [Segments.serial,List.nil_append,Grammar.run_append _ stop_ok fill]
+    rw [Segments.serialAt,List.nil_append,Grammar.run_append _ stop_ok fill]
     rfl
   | cons s ss ih =>
     obtain ⟨fits,size⟩ := List.forall_mem_cons.mp size
-    have path := converted (P.valid h s)
-    obtain ⟨q',first⟩ := segment_ahead (e := environment ctx src (normal w)) (S := S)
-      (Nat.le_refl _) rfl method path (eligible path fits.2) fits {} bit
-      (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill))
-    rw [show (phrases (P.tokens h s)).flatMap Phrase.tokens = P.tokens h s by
-      simpa [phrases] using restored [] (P.tokens h s)] at first
-    rw [Segments.serial,List.append_assoc]
-    refine .more (q := {}) (r := r) rfl Partial.front_unknown first ?_
-    have next := ih (h++s) size
-      (bit+((piece P S method h s ++ (Segments.serial id (piece P S method) (h++s) ss ++
-        (stop ++ fill))).length -
-        (Segments.serial id (piece P S method) (h++s) ss ++ (stop ++ fill)).length)) (q'.over r)
-    have place : (h++s).length = h.length+ReadAhead.extent (P.tokens h s) := by
-      rw [List.length_append,expands_extent (P.valid h s)]
-    rw [place] at next
-    exact next
+    obtain ⟨q',first⟩ := piece_ahead (ctx := ctx) (src := src) C h fits {} bit
+      (Segments.serialAt id (piece C) (h++s) (bit+(piece C h s bit).length) ss ++ (stop ++ fill))
+    have next := ih (h++s) size (bit+(piece C h s bit).length) (q'.over r)
+    rw [List.length_append,expands_extent (tokens_valid C h s)] at next
+    have used (tail : Bits) : bit+((piece C h s bit ++ tail).length-tail.length) =
+        bit+(piece C h s bit).length := by
+      rw [List.length_append,Nat.add_sub_cancel]
+    rw [Segments.serialAt,List.append_assoc]
+    exact .more (q := {}) (r := r) rfl Partial.front_unknown first ((used _).symm ▸ next)
 
 /-! ## The stream -/
 
 /-- The stream of all jobs: the window, the lead, the pieces and an empty last meta-block.
     The lead stands for the bytes h and may be empty. Each job gets the last window of
     input in front of its segments. -/
-def stream (P : Parse w) (S : Spelling w mode) (method : Method) (h : Bytes) (lead : Bits)
-    (gs : List (List Bytes)) : Bytes :=
-  pack ((normal w).wire ++
-    (lead ++ ((Segments.jobs (normal w).size id (piece P S method) h gs).flatten ++ stop)))
+def stream (C : Choices w mode) (h : Bytes) (lead : Bits) (gs : List (List Bytes)) : Bytes :=
+  pack ((normal w).wire ++ (lead ++
+    (Segments.joinAt ((normal w).wire.length+lead.length)
+      (Segments.jobsAt (normal w).size id (piece C) h gs) ++ stop)))
 
 variable {h : Bytes} {lead : Bits}
 
 /-- **The number of jobs leaves no trace.** -/
-theorem stream_jobs (P : Parse w) (S : Spelling w mode) (method : Method)
-    (same : gs.flatten = gs'.flatten) :
-    stream P S method h lead gs = stream P S method h lead gs' := by
-  rw [stream,stream,Segments.jobs_count (piece_local P S method) h same]
+theorem stream_jobs (C : Choices w mode) (same : gs.flatten = gs'.flatten) :
+    stream C h lead gs = stream C h lead gs' := by
+  rw [stream,stream,Segments.jobsAt_serial (piece_near C),Segments.jobsAt_serial (piece_near C),
+    same]
 
 /-- **Every segment is read ahead.** The meta-blocks behind the lead fit together when each
-    of them is read from an unknown ring. Their tokens are those of the parse. -/
-theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
+    of them is read from an unknown ring. Their tokens are those of the parse, or the bytes
+    of a raw segment. -/
+theorem stream_ahead (width : legal w) (C : Choices w mode)
     (size : ∀ s ∈ gs.flatten, Write.fits s) (r : Recent) :
-    ∃ bs fill, unpack (stream P S method h lead gs) = (normal w).wire ++ (lead++bs) ∧
-      (window false).run (unpack (stream P S method h lead gs)) = some (normal w,lead++bs) ∧
+    ∃ bs fill, unpack (stream C h lead gs) = (normal w).wire ++ (lead++bs) ∧
+      (window false).run (unpack (stream C h lead gs)) = some (normal w,lead++bs) ∧
       Parts (environment ctx src (normal w)) (· = {})
-        (8*(stream P S method h lead gs).length-bs.length) r h.length bs
-        (tokensOf P h gs.flatten) fill ∧
+        (8*(stream C h lead gs).length-bs.length) r h.length bs (tokensOf C h gs.flatten) fill ∧
       fill.length < 8 ∧ fill = List.replicate fill.length false := by
-  let bits := (normal w).wire ++
-    (lead ++ ((Segments.jobs (normal w).size id (piece P S method) h gs).flatten ++ stop))
+  let place := (normal w).wire.length+lead.length
+  let bits := (normal w).wire ++ (lead ++
+    (Segments.joinAt place (Segments.jobsAt (normal w).size id (piece C) h gs) ++ stop))
   let fill := List.replicate (padding bits.length) false
-  have whole : unpack (stream P S method h lead gs) = (normal w).wire ++ (lead ++
-      (Segments.serial id (piece P S method) h gs.flatten ++ (stop ++ fill))) := by
+  have whole : unpack (stream C h lead gs) = (normal w).wire ++ (lead ++
+      (Segments.serialAt id (piece C) h place gs.flatten ++ (stop ++ fill))) := by
     rw [stream,unpack_pack,align]
     change bits ++ fill = _
-    simp only [bits,Segments.jobs_serial (piece_local P S method),List.append_assoc]
-  refine ⟨_,fill,whole,?_,parts_pieces P S method h gs.flatten size _ r fill,?_,?_⟩
+    simp only [bits,Segments.jobsAt_serial (piece_near C),List.append_assoc]
+  have total := congrArg List.length whole
+  rw [unpack_length,List.length_append,List.length_append] at total
+  refine ⟨_,fill,whole,?_,?_,?_,?_⟩
   · rw [whole]
     exact window_read (shared := false) (w := normal w) ⟨width.1,width.2⟩ _
+  · rw [show 8*(stream C h lead gs).length -
+      (Segments.serialAt id (piece C) h place gs.flatten ++ (stop ++ fill)).length = place by
+        omega]
+    exact parts_pieces C h gs.flatten size place r fill
   · rw [List.length_replicate]
     unfold padding
     omega
@@ -420,36 +496,36 @@ theorem stream_ahead (width : legal w) (P : Parse w) (S : Spelling w mode) (meth
 
 /-- **The formal decoder returns the input.** The lead is any chain of meta-blocks of the
     format. An encoder can use literal contexts and the first ring there. -/
-theorem stream_decode (width : legal w) (P : Parse w) (S : Spelling w mode) (method : Method)
-    {m : History} (first : Lead (environment ctx src (normal w)) (normal w).wire.length {} m lead)
+theorem stream_decode (width : legal w) (C : Choices w mode) {m : History}
+    (first : Lead (environment ctx src (normal w)) (normal w).wire.length {} m lead)
     (size : ∀ s ∈ gs.flatten, Write.fits s) (plain : (environment ctx src (normal w)).Plain)
     {limit : Nat} (le : m.bytes.size+gs.flatten.flatten.length ≤ limit) :
-    decode ctx src false limit (stream P S method m.bytes.toList lead gs) =
+    decode ctx src false limit (stream C m.bytes.toList lead gs) =
       some (m.bytes.toList++gs.flatten.flatten) := by
   obtain ⟨bs,fill,whole,start,parts,fit⟩ := stream_ahead (ctx := ctx) (src := src)
-    (h := m.bytes.toList) (lead := lead) width P S method size m.recent
+    (h := m.bytes.toList) (lead := lead) width C size m.recent
   have total := congrArg List.length whole
   rw [unpack_length,List.length_append] at total
   rw [Array.length_toList] at parts
   have done := segments_decode plain start
-    (by rw [show 8*(stream P S method m.bytes.toList lead gs).length-(lead++bs).length =
+    (by rw [show 8*(stream C m.bytes.toList lead gs).length-(lead++bs).length =
       (normal w).wire.length by omega]; exact first) parts fit
-    (tokensOf_spells P m.bytes.toList gs.flatten) (limit := limit) (by simpa using le)
+    (tokensOf_spells C m.bytes.toList gs.flatten) (limit := limit) (by simpa using le)
   simpa using done
 
 /-- **The bytes of a decoder with several workers.** Every worker writes the bytes that it
     knows behind the bytes h of the lead, and one pass runs the copies that wait. The
     buffer then holds the input. -/
-theorem stream_settle (P : Parse w) {rule : List Deferred.Cell → Nat → Nat → Bool}
+theorem stream_settle (C : Choices w mode) {rule : List Deferred.Cell → Nat → Nat → Bool}
     (careful : Deferred.Careful rule) {buf : Bytes}
     (len : buf.length = h.length+gs.flatten.flatten.length)
     (front : ∀ i, i < h.length → buf[i]? = h[i]?)
     (known : ∀ (i : Nat) (b : UInt8),
-      (Deferred.cellsOf rule (tokensOf P h gs.flatten))[i]? = some (some b) →
+      (Deferred.cellsOf rule (tokensOf C h gs.flatten))[i]? = some (some b) →
         buf[h.length+i]? = some b) :
-    Deferred.settle buf (Deferred.listsOf rule h.length (tokensOf P h gs.flatten)) =
+    Deferred.settle buf (Deferred.listsOf rule h.length (tokensOf C h gs.flatten)) =
       h++gs.flatten.flatten := by
-  have run := (tokensOf_spells (ctx := contextTables) (src := { staticLists := [] }) P h
+  have run := (tokensOf_spells (ctx := contextTables) (src := { staticLists := [] }) C h
     gs.flatten).expands
   rw [List.flatten_append,show ([[]] : List Bytes).flatten = [] from rfl,List.append_nil] at run
   exact Deferred.settle_segments careful run (by simpa using len) front known

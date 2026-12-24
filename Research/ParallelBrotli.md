@@ -18,11 +18,14 @@ the input and on nothing else. A worker can read a segment
 early under two conditions. The segment has no literal
 contexts, and its distance codes do not refer to distances
 of another segment. The formal reader then finds the same
-tokens behind every earlier output. Some copies wait for
-that output. One serial pass over them has a ceiling, for
-every number of workers. The ceiling is gone if only the
-last window of each segment passes from one segment to the
-next.
+tokens behind every earlier output. A segment that breaks
+only the second condition has to wait for four distances,
+but not for the output.
+
+Some copies wait for the output. One serial pass over them
+has a ceiling, for every number of workers. The ceiling is
+gone if only the last window of each segment passes from
+one segment to the next.
 
 Nothing here is a measurement, and nothing describes a
 particular implementation.
@@ -33,7 +36,8 @@ particular implementation.
 | Join segments | Pieces of bits | `jobs_serial`, `jobs_pack` |
 | Read distance codes | Four entries, some unknown | `run_agrees`, `run_over` |
 | Read a meta-block | Tokens without output | `scan_run`, `run_exact` |
-| Read a stream | One worker per segment | `parts_stream`, `segments_decode` |
+| Read a stream | One worker per segment | `parts_stream`, `decode_parts` |
+| Write a stream | Codes for every ring | `segment_ahead`, `stream_decode` |
 | Literal contexts | Two texts for the same bits | `two_texts`, `no_reader` |
 | Waiting copies | Known cells and a list | `settle_draft`, `settle_segments` |
 | Finish in parallel | Windows first | `finish_tree`, `finish_fronts` |
@@ -158,6 +162,11 @@ the same bits and executes the same tokens. By
 bytes in the header. All places in the output are known at
 once.
 
+`scan_over` finds the exact ring behind a body that was
+read from an unknown ring. It has the distances that the
+body has recorded, and then the newest ones of the ring in
+front. `run_ring` states it for the formal reader.
+
 The reach of a copy is the smaller one of the window and
 the number of bytes in front. A longer distance names a
 [dictionary word](https://www.rfc-editor.org/rfc/rfc7932.html#section-8),
@@ -176,9 +185,11 @@ These are meta-blocks at the start of the stream, and they
 may use contexts and any distance code. The other workers
 start with an unknown ring. A worker that goes on to the
 next meta-block of its segment keeps the ring that it has
-recorded. `Parts` says that everything fits: a meta-block
+recorded, and a worker that is blocked may wait for the
+whole ring. `Parts` says that everything fits. A meta-block
 starts at the bit and at the output position where the one
-in front of it ends.
+in front of it ends, and what a worker knows of the ring is
+right there.
 
 **Theorem.** `parts_stream` proves that the formal decoder
 accepts such a stream. Its output is that of the lead and
@@ -186,14 +197,56 @@ then the expansion of all tokens. `segments_decode` is the
 side of an encoder. Let the tokens of every meta-block
 stand for a piece of the input behind the input in front
 of it, which each worker can check on its own. Then the
-decoder returns the input. `parts_settle` is the side of a
-decoder that writes known bytes first.
+decoder returns the input. `parts_settle`, `parts_fronts`
+and `parts_tree` are the side of a decoder. They connect
+the stream with three ways to finish the
+[waiting copies](#copies-that-wait).
+
+`decode_parts` is the other direction. Take any stream of
+the ordinary format that the formal decoder accepts.
+Workers with the ring in front of them read all of its
+meta-blocks, or one of these has literal contexts that are
+not flat. Nothing else blocks such a worker, by
+`block_blocked`. The ring behind a meta-block follows from
+the ring in front of it in one short step (`block_over`).
+This step needs no output bytes.
 
 The format has no list of its meta-blocks. Where a worker
 starts is an input of these theorems. It can come from an
 index beside the stream or from an earlier pass. A wrong
 start is harmless as long as the parts are compared, for
 then they do not fit.
+
+## An encoder for such segments
+
+[SegmentWriter](../RCompress/Formats/Brotli/SegmentWriter.lean)
+builds an encoder from parts of this library. A segment
+becomes one compressed meta-block with one literal tree
+and with codes that are trained for it alone. Its parse is
+any valid function of the last window and the segment. The
+greedy hash-chain parse of this library is an instance
+(`reference`), and so is every valid parse on the finder
+above (`onFinder`).
+
+The distance codes have to meet one condition. The packets
+of a segment are right behind every ring in front of it.
+`explicit` names every distance by its number. `own` takes
+a short code where the segment has recorded the distance
+itself.
+
+The segments may follow a lead. This is any chain of
+meta-blocks of the format, for example a first segment
+with literal contexts and with the four distances that
+every stream starts with.
+
+**Theorem.** `segment_ahead` proves that a worker reads
+such a meta-block from an unknown ring, at any bit
+position, and finds the tokens of the parse. By
+`stream_jobs` the stream does not depend on the number of
+jobs. In `stream_ahead` all meta-blocks behind the lead are
+read this way and fit together. By `stream_decode` the
+formal decoder returns the text of the lead and the input
+of the segments.
 
 ## Why literal contexts stop a worker
 
@@ -329,23 +382,32 @@ was not local in 342 of 504 short histories.
 
 A small encoder in the check parses segments with this
 finder and writes each one as a meta-block with codes of
-its own. In 48 divisions among jobs the joined pieces are
-the serial stream, also when the last job writes first.
-The formal decoder returns the inputs. One worker for each
+its own. The encoder of `stream` writes larger segments
+with a window of 1008 bytes, with and without short codes.
+In 50 divisions among jobs the joined pieces are the
+serial stream, also when the last job writes first. The
+formal decoder returns the inputs. One worker for each
 meta-block starts with an unknown ring and finds the
-tokens of the parse, and one pass over the waiting copies
-completes the bytes. Raw segments and larger segments with
-a window of 1008 bytes agree as well.
+tokens of the parse. One pass over the waiting copies
+completes the bytes, and so do windows that go first.
+
+Two more streams use distances of the segments in front.
+Four of their meta-blocks blocked a worker, and all four
+could be read again with the ring. In one stream the first
+segment has literal contexts. It blocks a worker that
+starts there, and the segments behind it are read ahead.
+Raw segments agree as well.
 
 Whole, shortened and damaged meta-blocks were read ahead
-4969 times, with an unknown or a known ring. The worker
-reported 3527 of them as invalid, and the formal reader
-failed on each of these. In 168 cases the worker was
-blocked. In all others the formal reader had the same rest
-and the expansion of the tokens as its output. Four
-references to the dictionary gave other tokens when the
-position changed. Both witness streams are valid and block
-a worker at their second meta-block.
+3733 times, with an unknown or a known ring. The worker
+reported 2664 of them as invalid, and the formal reader
+failed on each of these. In 118 cases the worker was
+blocked. In all others the formal reader had the same
+rest, the expansion of the tokens as its output, and the
+ring that `scan_over` states. Four references to the
+dictionary gave other tokens when the position changed.
+Both witness streams are valid and block a worker at their
+second meta-block.
 
 Of 1500 random lists of distance codes 1070 could be read
 behind an unknown ring. Their distances and the ring
@@ -364,12 +426,12 @@ valid greedy schedule and the bounds.
 set -eo pipefail
 lake build RCompress Audit
 lake test > .lake/brotli.txt
-grep -F '4969 meta-blocks ahead (168 blocked' .lake/brotli.txt
+grep -F '3733 meta-blocks ahead (118 blocked' .lake/brotli.txt
 grep -F '1070 code lists behind unknown rings' .lake/brotli.txt
 grep -F '1440 drafts (8085 waiting copies' .lake/brotli.txt
 ```
 
-The audit covers the ten new modules. Their theorems
+The audit covers the eleven new modules. Their theorems
 depend on `propext`, `Classical.choice` and `Quot.sound`
 only.
 
@@ -400,8 +462,10 @@ else is covered by the theorems.
    this number is at least the window.
 6. An error that a worker finds is an error of the stream
    if the meta-blocks in front of it fit. A blocked worker
-   has no result. Its segment is read again when the ring
-   and the output in front exist.
+   has no result. If a distance code blocked it, its
+   segment is read again when the ring in front is known.
+   If literal contexts blocked it, the output in front has
+   to exist as well.
 7. A copy waits if it reaches in front of the segment or
    if one of its source bytes waits. The second test is
    easy to forget.
@@ -419,18 +483,20 @@ number of workers.
 ## Limits and negative results
 
 The theorems cover the ordinary format without a shared
-dictionary. The parse, the codes and the costs of an
-encoder are arbitrary functions here. No theorem says that
-a segment which avoids contexts and old distances loses
-little.
+dictionary. They say nothing about the size of a stream. A
+segment that avoids contexts and the distances of other
+segments can lose bytes, and no theorem bounds this loss.
+Short codes inside of a segment are no sure gain. In the
+check they made the stream of similar records shorter and
+that of random distances longer.
 
 The reader theorems take the start positions as given.
-Without an index beside the stream, a decoder needs
-another source for them, and this note has none.
-
-`scan_run` says that the known entries of the ring behind
-a segment are right. The exact ring of `run_over` is
-proved for lists of distance codes and not for `scan`.
+Without an index beside the stream, one worker can find
+them. It reads all meta-blocks in order and needs no
+output for this, as long as the contexts are flat
+(`decode_parts`). The reading is then serial, and only the
+copies are left for the other workers. This note has no
+way to divide the reading as well.
 
 The model has equal workers, integer costs and free
 dispatch. Memory bandwidth and cache misses have no cost

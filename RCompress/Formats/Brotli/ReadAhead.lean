@@ -625,6 +625,48 @@ theorem scan_deep (plain : e.Plain) (flat : c.Flat) (deep : e.window ≤ h.bytes
     (Partial.agrees_unknown h.recent) (pos := e.window) (by omega)
   rwa [got] at both
 
+/-- The position counts only through the reach. -/
+theorem glance_reach {pos' : Nat} (same : min e.window pos = min e.window pos') :
+    glance e c s q pos k bs = glance e c s q pos' k bs := by
+  have eq (n : Nat) : min e.window (pos+n) = min e.window (pos'+n) := by omega
+  unfold glance
+  simp only [eq]
+
+/-- **The position counts only through the reach.** Behind at least one window of output a
+    worker can use the size of the window as its position. -/
+theorem scan_reach {pos' : Nat} (same : min e.window pos = min e.window pos') :
+    scan e c s q pos k bs = scan e c s q pos' k bs := by
+  fun_induction scan e c s q pos k bs generalizing pos' with
+  | case1 s q pos bs covered => rw [scan]; simp [covered]
+  | case2 s q pos bs open_ => rw [scan]; simp [open_]
+  | case3 s q pos k bs positive got | case4 s q pos k bs positive got =>
+    rw [glance_reach same] at got
+    rw [scan,ite_eq_right positive]
+    split <;> simp_all
+  | case5 s q pos k bs positive us q₁ s' mid got moves ih =>
+    rw [glance_reach same] at got
+    rw [progress_shift pos pos'] at moves
+    rw [ih (pos' := pos'+extent us) (by omega)]
+    conv => rhs; rw [scan,ite_eq_right positive]
+    split
+    next g => rw [got] at g; contradiction
+    next g => rw [got] at g; contradiction
+    next g =>
+      rw [got] at g
+      cases g
+      rw [ite_eq_left moves]
+  | case6 s q pos k bs positive us q₁ s' mid got stuck =>
+    rw [glance_reach same] at got
+    rw [progress_shift pos pos'] at stuck
+    rw [scan,ite_eq_right positive]
+    split
+    next => rfl
+    next g => rw [got] at g; contradiction
+    next g =>
+      rw [got] at g
+      cases g
+      rw [ite_eq_right stuck]
+
 /-! ## The ring behind a body -/
 
 /-- One command and the scan of the rest. -/

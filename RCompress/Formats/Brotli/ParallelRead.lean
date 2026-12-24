@@ -145,6 +145,17 @@ theorem block_invalid (plain : e.Plain) (agree : q.Agrees h.recent)
   | invalid => rw [read,done] at both; contradiction
   | blocked | done => rw [read] at got; contradiction
 
+/-- **The position counts only through the reach.** A worker behind at least one window of
+    output finds the same with the size of the window as its position. -/
+theorem block_reach {pos' : Nat} (same : min e.window pos = min e.window pos') :
+    block e bit q pos bs = block e bit q pos' bs := by
+  have body (kind : Kind) (bit : Nat) (bs : Bits) :
+      payload e bit q pos kind bs = payload e bit q pos' kind bs := by
+    unfold payload
+    cases kind <;> simp only [scan_reach same]
+  unfold block
+  simp only [body]
+
 /-! ## The ring behind a meta-block -/
 
 /-- A worker finds the same payload when it gets the ring in front of its segment. -/

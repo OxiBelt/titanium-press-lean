@@ -125,7 +125,8 @@ open Brotli Encode in
 /-- A compressed meta-block with codes of its own that is not the last one. -/
 def written (mode : Config) (n : Nat) (qs : List Packet) : Bits :=
   match train .payload mode qs with
-  | some x => SegmentWriter.openHeader n ++ preludeBits mode x.books ++ data mode.params x.books qs
+  | some x => SegmentWriter.openHeader false n ++
+      (preludeBits mode x.books ++ data mode.params x.books qs)
   | none => []
 
 open Brotli Encode in
@@ -223,14 +224,17 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
   -- The proved encoder with a window of 1008 bytes, with and without short codes.
   let P := SegmentWriter.reference 10 3 512 8
   let legal : Encode.legal 10 := ⟨by decide,by decide⟩
-  let own := SegmentWriter.own legal {}
+  let plain : SegmentWriter.Choices 10 {} :=
+    {parse := P, spelling := SegmentWriter.explicit legal {}}
+  let own := {plain with spelling := SegmentWriter.own legal {}}
+  let parse (ss : List Bytes) := serial id (fun h s => [P.tokens h s]) [] ss ++ [[]]
   let mut short := 0
   let mut sizes : List Nat := []
   for input in [sample 4200 7 11,records 4200] do
     let ss := cut [1200,600,1300] input
-    let tokens := SegmentWriter.tokensOf P [] ss
-    for S in [SegmentWriter.explicit legal {},own] do
-      let wire := SegmentWriter.stream P S .payload [] [] [ss]
+    let tokens := parse ss
+    for C in [plain,own] do
+      let wire := SegmentWriter.stream C [] [] [ss]
       sizes := sizes++[wire.length]
       verify "larger segments" (decompress codec 4200 wire == some input)
       let .done (tss,_) := workers e 9 wide.wire.length 0 ((unpack wire).drop wide.wire.length)
@@ -240,8 +244,8 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
           (Deferred.fronts Deferred.touches wide.size [] tss) tss).flatten == input)
     segments := segments+ss.length
     waiting := waiting+(Deferred.listsOf Deferred.touches 0 tokens).length
-    short := short+(tokens.flatMap fun ts => (own.packets (Encode.phrases ts)).filter fun q =>
-      q.index.any fun i => i.code < 16).length
+    short := short+(tokens.flatMap fun ts => (own.spelling.packets (Encode.phrases ts)).filter
+      fun q => q.index.any fun i => i.code < 16).length
   -- Short codes help in the records and not in the other text.
   verify "sizes" (match sizes with
     | [plain,short,plain',short'] => plain < short && short' < plain'
@@ -249,13 +253,26 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
   let input := records 2100
   let ss := cut [600,300,650] input
   for gs in [ss.map ([·]),[[],ss.take 1,ss.drop 1]] do
-    verify "the number of jobs" (SegmentWriter.stream P own .payload [] [] gs ==
-      SegmentWriter.stream P own .payload [] [] [ss])
+    verify "the number of jobs" (SegmentWriter.stream own [] [] gs ==
+      SegmentWriter.stream own [] [] [ss])
     divisions := divisions+1
+  -- The middle segment is noise. A rule that compares the sizes writes it raw.
+  let noise := (List.range 500).foldl (fun a _ => roll (a.headD 77)::a) []
+  let mixed := [records 700,noise.map fun x => UInt8.ofNat (x/65536),records 600]
+  let rule := {own with store := fun s x => decide (8*s.length+32 < x.length)}
+  let wire := SegmentWriter.stream rule [] [] [mixed]
+  verify "raw segments" (decompress codec 1800 wire == some mixed.flatten &&
+    wire == SegmentWriter.stream rule [] [] [mixed.take 1,mixed.drop 1] &&
+    wire.length < (SegmentWriter.stream own [] [] [mixed]).length)
+  let .done (tss,_) := workers e 9 wide.wire.length 0 ((unpack wire).drop wide.wire.length)
+    | throw <| IO.userError "a raw segment is blocked"
+  verify "raw segments ahead" (tss == SegmentWriter.tokensOf rule [] mixed &&
+    tss[1]? == mixed[1]?.map (·.map Token.lit) && filled [] tss == mixed.flatten)
+  segments := segments+3
   -- Segments that use the distances of the segments in front of them.
   let mut starts := 0
   for (mode,input) in [(Encode.Config.mk 0 0,records 2100),(.mk 1 3,sample 2100 3 5)] do
-    let tokens := SegmentWriter.tokensOf P [] (cut [600,300,650] input)
+    let tokens := parse (cut [600,300,650] input)
     let mut bits : Bits := []
     let mut r : Recent := {}
     let mut pos := 0
@@ -275,10 +292,10 @@ def jobs (codec : Standard) : IO (Nat × Nat × Nat × Nat × Nat) := do
     segments := segments+tokens.length-1
     starts := starts+n
   -- The first segment has literal contexts. It is read in order, the others ahead of it.
-  let first := SegmentWriter.openHeader 2 ++ ContextWitness.books ++ [true]
+  let first := SegmentWriter.openHeader false 2 ++ ContextWitness.books ++ [true]
   let later := sample 60 9 3
   let text := [97,99]++later++input
-  let wire := SegmentWriter.stream P own .payload [97,99] first [[later],[],[input]]
+  let wire := SegmentWriter.stream own [97,99] first [[later],[],[input]]
   let bits := (unpack wire).drop wide.wire.length
   verify "contexts in front" (workers e 9 wide.wire.length 0 bits == .blocked &&
     restarted e 9 wide.wire.length {} 0 bits == .blocked)
