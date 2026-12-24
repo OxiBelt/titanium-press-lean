@@ -448,6 +448,12 @@ memory of the output, and the model does not count memory
 at all. The constants a, c and tau are parameters. A
 statement about real speed needs a measurement of them.
 
+Symbols need a token list that does not depend on the
+window. LZMA has none, because the window selects the
+contexts of its literals. The
+[LZMA study](ParallelLZMA.md#a-literal-needs-the-window)
+has a witness.
+
 Rounds bound the memory for the output only. The input is
 one complete list of bytes, and a reader that receives it
 in pieces was not modeled. The checksums of the wrappers
