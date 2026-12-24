@@ -22,13 +22,23 @@ tokens behind every earlier output. A segment that breaks
 only the second condition has to wait for four distances,
 but not for the output.
 
+An encoder that wants to keep literal contexts can use
+[stripes](#stripes). No copy reaches out of its stripe,
+and a marker claims the position of the stripe and the
+last two bytes in front of it. A worker reads the stripe
+with this claim. If all claims turn out to be true, the
+joined outputs of the workers are the output of the serial
+decoder. If not, the serial decoder does the work.
+
 Some copies wait for the output. One serial pass over them
 has a ceiling, for every number of workers. The ceiling is
 gone if only the last window of each segment passes from
 one segment to the next.
 
-Nothing here is a measurement, and nothing describes a
-particular implementation.
+Nothing here is a measurement, apart from the sizes in the
+[handoff](#handoff), which come from the Rust library
+titanium-press. Nothing else describes a particular
+implementation.
 
 | Step | Object | Main theorems |
 |---|---|---|
@@ -39,6 +49,9 @@ particular implementation.
 | Read a stream | One worker per segment | `parts_stream`, `decode_parts` |
 | Write a stream | Codes for every ring | `segment_ahead`, `stream_decode` |
 | Literal contexts | Two texts for the same bits | `two_texts`, `no_reader` |
+| Read a stripe | Contexts from a claim | `guarded_sound`, `guarded_iff` |
+| Decode stripes | All workers, or the serial decoder | `stripes_sound`, `parallel_eq_serial` |
+| Write stripes | One encoder for each stripe | `stripes_parallel` |
 | Waiting copies | Known cells and a list | `settle_draft`, `settle_segments` |
 | Finish in parallel | Windows first | `finish_tree`, `finish_fronts` |
 | Schedule | One pass or windows | `replay_ceiling`, `late_no_ceiling` |
@@ -266,6 +279,108 @@ One literal tree is enough for flat contexts, by
 `coding_flat`. Block types with a tree for each of them
 are flat as well.
 
+## Stripes
+
+Literal contexts make a stream shorter. An encoder can
+keep them if the stream says where a worker may start and
+which two bytes are in front of that place. The encoder
+divides its input into stripes and keeps two rules.
+
+1. No copy in a stripe reaches in front of its start.
+2. No distance code in a stripe refers to a distance from
+   before its start.
+
+A meta-block of metadata stands between two stripes. This
+marker claims the number of output bytes in front of the
+next stripe, the last two of them and the length of a
+stripe in the stream. Every decoder can read such a
+stream, because a decoder skips metadata.
+
+[StripeRead](../RCompress/Formats/Brotli/StripeRead.lean)
+has the guarded reader, which is the program of a worker.
+It starts with the claim and an unknown ring. The contexts
+of the first two literals use the claimed bytes, and all
+others use the bytes of the stripe. The claimed position
+decides whether a distance is a copy or names a dictionary
+word. A copy reads the bytes of the stripe and no others.
+It fails if it reaches in front of them (`fetch_front`). A
+code that refers to an unknown entry of the ring fails as
+well.
+
+**Theorem.** Let the guarded reader read some bits and
+return its bytes and its ring. Take any output that has
+the claimed length and ends with the claimed bytes, and
+any ring. By `guarded_sound` the serial reader behind them
+reads the same meta-blocks and ends at the same bit. It
+appends the bytes of the worker, and its ring has all
+entries that the worker knows. Every context map is
+allowed.
+
+`guarded_complete` is the other direction. The relation
+`Kept` is the serial reader with both rules at every
+command. If the claim is true, the guarded reader succeeds
+on every stripe that the serial reader accepts under these
+rules, with the same result. By `guarded_iff` it accepts
+no other stripe.
+
+[StripeStream](../RCompress/Formats/Brotli/StripeStream.lean)
+gives each stripe to a worker. A worker gets its bits, the
+position of the first one and the claim. Only the worker
+of the first stripe knows the ring. One pass over the
+results then makes the decision. It accepts if no worker
+has failed, if each one has used exactly the bits of its
+stripe, and if every claim is true for the joined outputs
+in front of the stripe. The last stripe has to end the
+stream. In every other case the serial decoder reads the
+whole stream.
+
+**Theorem.** If all workers are accepted, the joined
+outputs are the output of the serial reader
+(`stripes_sound`). By `parallel_eq_serial` the decoder with
+workers is the serial decoder for every input, also where
+that finds an error, and for every list of claims. So the
+markers decide how long it takes, but not what the result
+is. The workers of a stream are accepted if its stripes
+keep both rules and its claims are true (`fast_complete`).
+
+The two bytes have to be compared.
+[StripeWitness](../RCompress/Formats/Brotli/StripeWitness.lean)
+uses the stream with two literal trees from the last
+section and a marker that claims the wrong last byte. The
+position is right, and no worker fails. The joined output
+is 0 99 98, but the serial decoder returns 0 97 99
+(`loose_wrong`). With the true claim the same two workers
+return the right text, although the contexts of the second
+stripe are not flat (`contexts_accepted`).
+
+[StripeWriter](../RCompress/Formats/Brotli/StripeWriter.lean)
+connects stripes with the encoder above. What a worker
+reads ahead without any output, the guarded reader reads
+too if the copies stay in the stripe (`block_ahead`). So
+this encoder can write every stripe as if the input
+started there. By `stripes_parallel` all workers are
+accepted for its streams, and their joined output is the
+input. This encoder has one literal tree, so it does not
+use what stripes are made for. For an encoder with
+contexts `fast_complete` is the general statement, and the
+two rules remain to be shown for it.
+
+The model leaves out the following.
+
+- How a decoder finds the markers. The claims are an
+  argument, and the theorem holds for all of them. A
+  search that finds nonsense costs time only.
+- Input in pieces. The whole stream is there at the start.
+- Memory. The output limit is tested, but there is no
+  statement about the room that the workers need or about
+  an allocation that fails. A decoder that gives up for
+  such a reason takes the serial way, as with no claims.
+- Threads. The workers are functions. There is no shared
+  buffer, no order in which they finish, and no early stop
+  when one of them has failed.
+- The kind of an error. A failed decoder returns nothing.
+- Time and size.
+
 ## Copies that wait
 
 [DeferredCopies](../RCompress/Algorithms/DeferredCopies.lean)
@@ -409,6 +524,16 @@ dictionary gave other tokens when the position changed.
 Both witness streams are valid and block a worker at their
 second meta-block.
 
+Thirteen streams have 38 stripes with contexts, dictionary
+words, copies and raw bytes. Two of these streams break a
+rule, and their workers are refused. For all others the
+joined outputs are what the formal decoder returns. All
+152 wrong claims about positions, bytes and lengths were
+refused. Without the comparison of the two bytes 7 of them
+gave a wrong text. The decoder with workers agreed with
+the formal decoder on 400 damaged streams. Its workers
+were accepted on 115 of them, and 246 had an error.
+
 Of 1500 random lists of distance codes 1070 could be read
 behind an unknown ring. Their distances and the ring
 behind them were those of the serial reader for four rings
@@ -427,18 +552,60 @@ set -eo pipefail
 lake build RCompress Audit
 lake test > .lake/brotli.txt
 grep -F '3733 meta-blocks ahead (118 blocked' .lake/brotli.txt
+grep -F '38 stripes of 13 streams (154 refused' .lake/brotli.txt
 grep -F '1070 code lists behind unknown rings' .lake/brotli.txt
 grep -F '1440 drafts (8085 waiting copies' .lake/brotli.txt
 ```
 
-The audit covers the eleven new modules. Their theorems
+The audit covers the fifteen new modules. Their theorems
 depend on `propext`, `Classical.choice` and `Quot.sound`
 only.
 
 ## Handoff
 
-A port has to establish the following facts. Everything
-else is covered by the theorems.
+The Rust library titanium-press uses [stripes](#stripes),
+because its encoder gains from literal contexts. Segments
+that a worker reads without the output in front have to do
+without them. For the joined Silesia corpus this made the
+output 2.4 % larger. Stripes keep the contexts, and there
+the output was 0.04 to 0.15 % larger. These sizes were
+measured with that library, and no check here repeats
+them. Stripes also have no waiting copies.
+
+An encoder with stripes has to establish these facts.
+
+1. No candidate of the match finder lies in front of the
+   stripe. An empty table at its start is enough.
+2. A short distance code refers to a distance that the
+   stripe has recorded. The code 0 records nothing, and a
+   dictionary word records nothing. The first stripe may
+   use the four distances that every stream starts with.
+3. The distance of a dictionary word depends on the
+   position in the whole output, and the contexts of the
+   first two literals depend on the bytes in front of the
+   stripe.
+4. The markers are true. A false one changes no result,
+   but then the serial decoder does the work.
+
+A decoder with stripes has to establish these facts.
+
+1. The guarded reader differs from the serial one in the
+   position, the two bytes, the unknown ring and the bound
+   of a copy, and in nothing else. It tests the bound
+   before it reads a byte.
+2. A worker gets exactly the bits of its stripe. It ends
+   between two meta-blocks and has used all of them. Only
+   the last one reads the last meta-block of the stream.
+3. Every worker has written as many bytes as there are
+   between two claimed positions. Both claimed bytes are
+   compared with the output when all workers are done.
+4. In every other case the serial decoder reads the whole
+   stream, and its result or its error is the answer.
+
+The other design needs no markers. Its segments have no
+contexts, and copies between them are allowed. A port has
+to establish the following facts. Everything else is
+covered by the theorems.
 
 1. The finder enters every position, or every position of
    a fixed grid, and nothing that the parse does changes
@@ -486,6 +653,8 @@ The theorems cover the ordinary format without a shared
 dictionary. They say nothing about the size of a stream. A
 segment that avoids contexts and the distances of other
 segments can lose bytes, and no theorem bounds this loss.
+The same is true for a stripe, whose copies and distances
+start anew.
 Short codes inside of a segment are no sure gain. In the
 check they made the stream of similar records shorter and
 that of random distances longer.
@@ -495,8 +664,10 @@ Without an index beside the stream, one worker can find
 them. It reads all meta-blocks in order and needs no
 output for this, as long as the contexts are flat
 (`decode_parts`). The reading is then serial, and only the
-copies are left for the other workers. This note has no
-way to divide the reading as well.
+copies are left for the other workers. The markers of
+stripes are an index inside of the stream. For streams
+without markers this note has no way to divide the reading
+as well.
 
 The model has equal workers, integer costs and free
 dispatch. Memory bandwidth and cache misses have no cost
