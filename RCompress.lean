@@ -2763,3 +2763,4 @@ import RCompress.Formats.Brotli.SegmentWriter
 import RCompress.Formats.Brotli.StripeRead
 import RCompress.Formats.Brotli.StripeStream
 import RCompress.Formats.Brotli.StripeWitness
+import RCompress.Formats.Brotli.StripeWriter
