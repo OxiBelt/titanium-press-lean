@@ -1,7 +1,7 @@
 import Checks.ParallelDecoding
 
-/-! One Zstandard stream on many workers: repeat offsets, groups, planes, tables, segments
-    and the cost model. -/
+/-! One Zstandard stream on many workers: repeat offsets, groups, planes, tables, segments,
+    frames that stand alone and the cost model. -/
 
 namespace Checks.ParallelZstandard
 open RCompress Wire LZ LZ.Shared Zstd Zstd.Parallel
@@ -794,6 +794,115 @@ def schedules : IO Nat := do
       count := count+2
   return count
 
+/-! ## Frames that stand alone -/
+
+/-- A frame that states a size of its content, with a window of 131072 bytes. -/
+def stating (size : Nat) (bs : List Block) : Bytes :=
+  magic++[0x80,0x38]++little 4 size++(flagLast bs).flatMap Block.bytes
+
+/-- A skippable frame. -/
+def skipped (payload : Bytes) : Bytes :=
+  little 4 0x184d2a50++little 4 payload.length++payload
+
+/-- Streams of several frames against the serial decoder. Returns the number of inputs, of
+    those that are rejected and of cuts between two frames that look like a whole stream. -/
+def standAlone : IO (Nat × Nat × Nat) := do
+  let mut count := 0
+  let mut rejected := 0
+  let mut silent := 0
+  for seed in [:40] do
+    let parts := (List.range (2+seed%4)).filterMap fun k => Id.run do
+      let bodies := randomBodies ⟨131072,[],.rfc⟩ [] 131072 4 (seed*7919+k*104729+3) false
+      let blocks := bodies.map pack
+      return (Zstd.decode http 400 (enframe blocks)).map fun out => (blocks,out)
+    verify "parts" (parts.length == 2+seed%4)
+    let whole := (parts.map Prod.snd).flatten
+    let wires := parts.map fun (bs,out) => stating out.length bs
+    -- One frame of a part may state a wrong size.
+    for wrong in [false,true] do
+      let bad := seed%parts.length
+      let wires := if wrong then (parts.zipIdx.map fun ((bs,out),k) =>
+        stating (if k == bad then out.length+1 else out.length) bs) else wires
+      let wire := (wires.map fun w => w++skipped [1,2,3]).flatten
+      let some fs := readSeries (wire.length/8) wire | throw <| IO.userError "frames"
+      let some raw := fs.mapM Frame.stated | throw <| IO.userError "stated sizes"
+      let total := raw.sum
+      let runs := apart (decodeFrame http) Frame.share fs
+      for k in [total-1,total,total+9] do
+        let expected := if total ≤ k then runs.map List.flatten else none
+        verify "frames apart" (Zstd.decode http k wire == expected)
+        count := count+1
+        if expected.isNone then rejected := rejected+1
+      verify "a wrong size" (runs.isNone == wrong)
+      -- The frames in front of the wrong one are decoded ahead, the serial decoder goes on.
+      let ahead := if wrong then 2*bad else fs.length/2
+      let some outs := apart (decodeFrame http) Frame.share (fs.take ahead)
+        | throw <| IO.userError "frames ahead"
+      let front := outs.flatten
+      verify "frames ahead" (concatenate (decodeFrame http) total fs ==
+        (concatenate (decodeFrame http) (total-front.length) (fs.drop ahead)).map (front++·))
+      -- The workers write in another order, into a buffer with other bytes.
+      if let some outs := runs then
+        let writes := (sumsFrom 0 (fs.map Frame.share)).zip outs
+        let odd := writes.filter fun (o,_) => o%2 == 1
+        let even := writes.filter fun (o,_) => o%2 == 0
+        verify "places" (writes == starts 0 outs && outs.flatten == whole)
+        for order in [writes,writes.reverse,odd++even] do
+          verify "frames in any order" (placeAll (List.replicate total 0xee) order == whole)
+    -- A cut between two frames is a stream with a part of the data. One byte less is not.
+    let wire := wires.flatten
+    let first := (wires.head?.getD []).length
+    verify "cut between two frames" ((Zstd.decode http 4000 (wire.take first)).isSome)
+    silent := silent+1
+    for less in [1,2,3,4,5,6,7] do
+      verify "without the last bytes" ((Zstd.decode http 4000 (wire.take (first-less))).isNone &&
+        (Zstd.decode http 4000 (wire.take (wire.length-less))).isNone)
+      count := count+2
+      rejected := rejected+2
+  return (count,rejected,silent)
+
+open Workers in
+/-- An instance of the scaling theorem. If a stream has at least 4032 frames of the same cost,
+    64 workers are 63 times as fast as one. -/
+example (K c : Nat) (long : 4032 ≤ K) (pos : 0 < c) :
+    ∃ s, (loose (List.replicate K c)).Valid 64 s ∧
+      63 ≤ speedup (K*c) ((loose (List.replicate K c)).makespan s) := by
+  obtain ⟨s,ok,greedy⟩ := (loose (List.replicate K c)).exists_greedy (p := 64) (by decide)
+    List.nodup_range
+  refine ⟨s,ok,?_⟩
+  have sum : (List.replicate K c).sum = K*c := by simp
+  have enough := Nat.mul_le_mul_right c long
+  have fast := frames_scaling (ε := 1/64) (longest := c) (by grind) (by decide) greedy
+    (fun x mem => Nat.le_of_eq (List.eq_of_mem_replicate mem))
+    (by rw [sum,show (1/64 : Rat).den = 64 by decide +kernel];omega)
+    (by rw [sum];exact Nat.mul_pos (by omega) pos)
+  rw [sum] at fast
+  refine Rat.le_trans ?_ fast
+  grind
+
+open Workers in
+/-- Simulated schedules of frames against the bounds. -/
+def queues : IO Nat := do
+  let mut count := 0
+  let start (xs : List (Nat × Nat)) (j : Nat) : Nat := (xs.lookup j).getD 0
+  for p in [1,2,3,5,8] do
+    for K in [1,2,3,5,8,13] do
+      for kind in [0,1,2] do
+        let cost (k : Nat) : Nat := if kind == 0 then 7 else if kind == 1 then
+          (if k+1 == K then 3 else 7) else roll (k*41+p)/4096%9+1
+        let costs := (List.range K).map cost
+        let longest := costs.foldl max 0
+        let P := loose costs
+        for order in [P.jobs,P.jobs.reverse] do
+          let s := start (simulate P p order)
+          let T := P.makespan s
+          let W := costs.sum
+          let m := W/longest
+          verify "queue of frames" (lawful P p s && P.work == W && p*m*T ≤ (m+p-1)*W &&
+            W ≤ p*T && costs.all (· ≤ T) && (kind != 0 || W ≤ K*T))
+          count := count+1
+  return count
+
 end Checks.ParallelZstandard
 
 namespace Checks
@@ -811,15 +920,19 @@ def parallelZstandard : IO Unit := do
   let machines ← machines
   let loads ← work
   let count ← schedules
+  let (lone,refusals,silent) ← standAlone
+  let lines ← queues
   verify "both outcomes occur" (never > 0 && depends > 0 && t.accepted > 0 && t.late > 0 &&
     t.rejected > t.late && t.references > t.chains && t.chains > 0 && rejected > 0 &&
-    refused > 0 && reused > 0 && again > 0 && astray > 0 && repeated > 0)
+    refused > 0 && reused > 0 && again > 0 && astray > 0 && repeated > 0 && refusals > 0 &&
+    refusals < lone)
   IO.println s!"checked {lists} offset lists ({never} always fail, {depends} for some \
     offsets), {t.divisions} block divisions ({t.accepted} streams, {t.rejected} rejected, \
     {t.late} of them at their place only, {t.references} references, {t.chains} of them to \
     references), {rounds} fill orders, {marks} plane symbols, {reads+more} Zstandard inputs \
     in groups ({rejected+refused} rejected, {again} failures found again, {reused} tables \
     reused), {sets} sets of hints ({astray} wrong runs), {jobs+machines} job divisions \
-    ({repeated} repeat offsets), {loads} loads and {count} schedules"
+    ({repeated} repeat offsets), {loads} loads, {count+lines} schedules and {lone} streams of \
+    frames that stand alone ({refusals} rejected, {silent} cuts between two frames)"
 
 end Checks

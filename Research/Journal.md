@@ -23905,3 +23905,12 @@ See the [diagnostic and proof boundary](RollingHistory.md#array-ownership-during
 [Derivation and limits](ParallelZstandard.md).
 
 **Next.** Measure the costs of a scan step, a commit, copies with references and the fill in a port, and choose the share size from them. Measure how much an encoder loses at a segment start. Bound the loss for an encoder that keeps L bytes of history, and model a reader that receives its input in pieces.
+
+## 322 · Zstandard frames that stand alone
+
+**Proof.** Frames that state the size of their content are decoded apart, each with its stated size as the limit. If all succeed and the sizes fit into the limit of the call, the serial decoder returns their outputs in order, and it fails in every other case. The places of the outputs are the prefix sums of the stated sizes, and writes in any order give the serial output. The serial decoder goes on behind any number of frames that were decoded ahead. Parts of an input that are compressed on their own are one stream of the whole input. A stream without its last bytes, up to seven of them, is never a stream, so an encoder that keeps one byte back never leaves an output that looks complete. Every greedy schedule of frames on p workers is at least p m / (m + p - 1) times as fast as one worker when the stream costs at least as much as m of its longest frame. The rate has no ceiling as the number of frames grows, and the number of equal frames is a ceiling for one stream.
+
+**Evidence.** In 40 streams of 2 to 5 random frames with skippable frames between them, and in the same streams with one wrong size, 240 comparisons under three limits agreed with the serial decoder. The outputs written in three orders into a used buffer were the serial output. All 560 streams that lost one to seven bytes at the end of a frame were rejected, and all 40 cuts between two frames were accepted with a part of the data. The 180 simulated queues met the bounds.
+[Derivation and limits](ParallelZstandard.md).
+
+**Next.** Join frames apart and groups inside a frame in one plan, and prove a bound for idle workers that enter a frame that is not done.

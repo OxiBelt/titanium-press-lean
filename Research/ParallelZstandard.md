@@ -36,6 +36,7 @@ implementation.
 | Store the symbols | A byte and a 16-bit number | `pair_injective`, `planes_serial` |
 | Decode a stream | Groups of blocks | `blocks_apart`, `stream_groups` |
 | Encode a stream | Segments that start over | `startOver_jobs`, `jobs_frame` |
+| Decode frames apart | Stated sizes | `frames_apart`, `cut_stream` |
 | Schedule | Dependent jobs | `shared_time`, `shared_scaling` |
 | Count the work | Groups in flight | `hostile_work` |
 
@@ -338,6 +339,64 @@ DEFLATE study, K jobs of cost at most q take
 on p workers. The rate grows with p as long as there are
 many more jobs than workers. Every job reads L bytes of
 history again, and long segments make this share small.
+
+## Frames that stand alone
+
+A segment needs the last L bytes in front of it, so a
+decoder cannot start there. A frame needs nothing. An
+encoder can start a new frame after every so many bytes.
+It pays with a larger stream, because every frame forgets
+the data in front of it.
+[Frames](../RCompress/Formats/Zstd/Parallel/Frames.lean)
+treats a stream of such frames. The header of a frame may
+state the size of its content. The sizes of all frames in
+front of a frame give its place in the output before
+anything is decoded.
+
+**Theorem.** `frames_apart` is about any list of frames
+that state their sizes. Every worker decodes a frame with
+its stated size as the limit. If all of them succeed and
+the sizes fit into the limit of the call, the serial
+decoder returns the outputs in order. It fails in every
+other case. `frames_placed` proves that the places are
+the prefix sums of the stated sizes, and that the workers
+may write in any order. `frames_front` treats a list that
+goes on with other frames. The serial decoder goes on
+behind the frames that were decoded ahead. That covers a
+frame that does not state its size and a frame that
+fails. So a port can find the error of the serial decoder
+here as well.
+
+`parts_stream` is the statement about the encoder. Parts
+of the input that are compressed on their own are one
+stream of the whole input. No field of the format tells
+how many frames follow. A stream that ends between two
+frames is therefore a stream with a part of the data.
+**Theorem.** `cut_stream` proves that a stream without
+its last byte is never a stream, and the same for up to
+seven bytes. An encoder that keeps the last byte of a
+frame back until it writes more never leaves an output
+that looks complete by mistake.
+
+**Bound.** Frames are independent jobs. Let all frames
+together cost at least as much as m of the longest one.
+`frames_speedup` proves for every greedy schedule that p
+workers are at least
+
+    p m / (m + p - 1)
+
+times as fast as one. `frames_scaling` draws the
+conclusion that there is no ceiling. For every p and
+every ε a stream with enough frames of a fixed size
+reaches the speedup (1 - ε) p. With 4032 frames of the
+same cost 64 workers are 63 times as fast as one.
+`frames_ceiling` is the other side. As long as one worker
+decodes a frame, a stream of m equal frames is never
+decoded more than m times as fast. Idle workers can lift
+this ceiling with the groups of this note, inside a frame
+that is not done. The ends of the frames come from the
+walk over the block headers, so `header_ceiling` below
+holds here, too.
 
 ## Time in a cost model
 
@@ -667,6 +726,7 @@ finder was shown to satisfy it.
 
 Groups end at block boundaries. A frame with one block has
 one group, and the entropy coding of a group is decoded by
-one worker. The frames of one input are taken one after
-another. The input is one complete list of bytes. A reader
-that receives it in pieces was not modeled.
+one worker. No theorem joins the two ways to use workers,
+frames apart and groups inside a frame, in one schedule.
+The input is one complete list of bytes. A reader that
+receives it in pieces was not modeled.

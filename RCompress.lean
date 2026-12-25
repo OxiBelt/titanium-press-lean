@@ -2758,5 +2758,6 @@ import RCompress.Formats.Zstd.Parallel.Tables
 import RCompress.Formats.Zstd.Parallel.Starts
 import RCompress.Core.Restarts
 import RCompress.Formats.Zstd.Parallel.Segments
+import RCompress.Formats.Zstd.Parallel.Frames
 import RCompress.Cost.SharedFill
 import RCompress.Formats.Zstd.Parallel.Work
