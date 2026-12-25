@@ -57,6 +57,7 @@ import Checks.RollingSplits
 import Checks.Jobs
 import Checks.ParallelDecoding
 import Checks.ParallelLZMA
+import Checks.BlockPlans
 
 open RCompress
 
@@ -917,4 +918,5 @@ def main : IO Unit := do
   Checks.jobs
   Checks.parallelDecoding
   Checks.parallelLZMA
+  Checks.blockPlans
   oracleChecks
