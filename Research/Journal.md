@@ -23905,3 +23905,12 @@ See the [diagnostic and proof boundary](RollingHistory.md#array-ownership-during
 [Derivation and limits](ParallelLZMA.md).
 
 **Next.** Measure the ratio of a parser that works on single segments against one that carries its prices along. Find a cheap upper estimate for the bytes that a reset costs. Prove the token layer, so that the round trip ends at bytes, and measure the phase costs in a port.
+
+## 322 · Blocks for a whole input within a budget
+
+**Proof.** For a list of pieces with a decoding work and a loss at each possible cut, one pass finds the smallest loss under a limit on the blocks, and halving finds the smallest limit that a budget allows. No plan within the budget has a shorter longest block. The plan does not know the number of workers. On any number of them, in any order in which none waits, it takes less than twice the time of the best plan within the budget, and with a worker for every block it takes the best time. A speedup needs as many blocks. Neither blocks of the same length nor the best plan can be decided by an encoder with a bounded delay, so an encoder for a stream of unknown length needs the rule of the preceding entry.
+
+**Evidence.** All 6132 plans of 108 short inputs confirm the limit, the losses and the bounds on one to six workers. The largest ratio to the best time was 1.42. A program with a queue agrees with the recursion for every limit.
+[Derivation and limits](ParallelLZMA.md#blocks-for-a-whole-input).
+
+**Next.** Measure how well the losses can be estimated before the encoder codes, and what such plans gain in a port.

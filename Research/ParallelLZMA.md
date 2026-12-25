@@ -36,6 +36,7 @@ implementation.
 | Read without a window | One chunk, two results | `window_decides` |
 | Read alone | Units between resets | `stream_units`, `units_placed` |
 | Choose the resets | A budget | `loss_share`, `cut_count` |
+| Choose them for a whole input | Plans of blocks | `best_le`, `budget_workers` |
 | Schedule | Dependent jobs | `encode_scales`, `cuts_scale` |
 
 Threads for LZMA are not new.
@@ -303,6 +304,42 @@ coder into the chain of decisions. **Theorem.**
 the sizes and upper estimates of the losses. The true
 losses stay within the share of the true sizes.
 
+## Blocks for a whole input
+
+An encoder that has the whole input can choose better
+places than a rule that only knows the losses so far.
+[BlockPlans](../RCompress/Algorithms/BlockPlans.lean)
+divides a list of pieces into blocks. Each piece has the
+work of its decoder and the bytes that a cut in front of
+it loses. **Theorem.** `best_plan` gives a plan whose
+losses stay within a budget. By `best_le` no other plan
+within the budget has a shorter longest block. One pass
+over the pieces decides whether a limit on the blocks is
+possible (`allows_iff`). A higher limit is possible too,
+so halving finds the smallest one.
+
+The rule does not ask how many workers the decoder has.
+**Bound.** Let T be its time under any greedy schedule on
+p workers, and let T' be the time of any other plan within
+the budget under any schedule on p workers. Then
+`budget_workers` states
+
+    p T <= (2 p - 1) T'.
+
+With as many workers as blocks T is not longer than T'
+(`budget_wide`). Such an encoder writes bytes that depend
+on the input and the budget only, and never loses a factor
+of two against one that asks for the number of workers.
+By `blocks_needed` a speedup of s needs at least s blocks.
+
+**Theorem.** A rule for a whole input is out of reach for
+an encoder that has to decide on the way. `equal_late`
+shows this for a fixed number of blocks of the same
+length, whatever the delay of the encoder is. `best_late`
+gives inputs of equal pieces whose best plan has its only
+cut in the middle. The rule of the section above is the
+one for an encoder with a limited buffer.
+
 ## Time in a cost model
 
 [LaneSchedule](../RCompress/Cost/LaneSchedule.lean) uses
@@ -414,6 +451,15 @@ lose up to 30 bytes at a cut. It turns 2400 segments into
 644 units. All 92 simulated schedules satisfy the bounds,
 and 88 of them were checked to be valid and greedy.
 
+[The checks of the plans](../Checks/BlockPlans.lean) try
+all 6132 plans of 108 short inputs. For every budget the
+rule finds the shortest longest block, and a program with
+a queue finds the smallest loss for every limit in one
+pass. On one to six workers the plans of the rule take at
+most 1.42 times the best time within the budget, with the
+longest blocks first. With as many workers as blocks they
+take the best time.
+
 Reference tool, separate from the Lean results: liblzma
 5.4.5 decodes the stream of the whole encoder to the
 input. The check stores the CRC-32 of that stream. Behind
@@ -428,9 +474,10 @@ grep -F 'LZMA finder passed 270 inputs with 20927 matches' .lake/lzma.txt
 grep -F 'LZMA model passed 28 segments with 20091 events' .lake/lzma.txt
 grep -F '706 damaged streams with 56 accepted' .lake/lzma.txt
 grep -F 'LZMA encoder passed 2440 bytes in 23 segments, 44 chunks' .lake/lzma.txt
+grep -F 'block plans passed 108 inputs with 6132 plans' .lake/lzma.txt
 ```
 
-The audit covers the 13 new modules. Their theorems depend
+The audit covers the 14 modules of this study. Their theorems depend
 on `propext`, `Classical.choice` and `Quot.sound` only.
 
 ## Handoff
@@ -469,7 +516,9 @@ else is covered by the theorems.
    position count, and the byte in front of its first
    literal counts as 0.
 8. Estimates for the budget are on the safe side: sizes
-   are not too large and losses are not too small.
+   are not too large and losses are not too small. The
+   plan for a whole input reads the same estimates. They
+   do not depend on the number of workers.
 9. A decoder cuts the stream only at control bytes 1 and
    from 224 on. It checks every size against the output
    limit before it places a unit.
@@ -509,6 +558,12 @@ the data. If an input repeats a window of random bytes, a
 cut costs about the size of the window. L can then be
 large, and units get long. A stream that was written
 without resets has one unit and no parallel decoder here.
+
+The plan for a whole input is the best one for the given
+works and losses. In truth the loss of a cut also depends
+on the cut in front of it, since a match that crosses both
+is lost once. How well an encoder can estimate the losses
+before it codes is not part of any statement.
 
 The cost model has equal workers, integer costs and free
 dispatch. Memory bandwidth, cache misses and memory are

@@ -2778,4 +2778,4 @@ and [journal](Journal.md) cover reproduction and investigation history.
 
 ## One LZMA2 stream with many workers
 
-- [One LZMA2 stream written and read by many workers](ParallelLZMA.md) proves that tree finders in lanes, scans over token states and probabilities and one range coder per chunk give the bytes of a serial encoder, that units between dictionary resets decode on their own, and bounds the lost bytes and the time of both schedules.
+- [One LZMA2 stream written and read by many workers](ParallelLZMA.md) proves that tree finders in lanes, scans over token states and probabilities and one range coder per chunk give the bytes of a serial encoder, that units between dictionary resets decode on their own, and bounds the lost bytes and the time of both schedules. For a whole input it finds the best blocks that a budget allows, for any number of workers.
